@@ -57,7 +57,7 @@ for (const options of [{ lock: null }, { lock: async () => { throw new Error('de
     assert.ok(s.inputCapture, 'desktop exposes supported capture controller');
     await s.inputCapture.enter();
     assert.equal(s.inputCapture.state, 'partial');
-    assert.match(s.captureStatus.textContent, /fullscreen or keyboard lock|keyboard lock/i);
+    assert.match(s.captureStatus.textContent, /keyboard lock/i);
     assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/);
   });
 }

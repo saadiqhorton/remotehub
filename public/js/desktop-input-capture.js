@@ -80,7 +80,11 @@ export class DesktopInputCapture {
           try { this.keyboard?.unlock?.(); } catch { /* Browser may already have released it. */ }
           this.keyboardRequested = false;
         }
-        this.update('partial', 'The browser did not allow fullscreen or keyboard lock.');
+        // Fullscreen never started: stay idle so Capture input can be tried again.
+        // Partial is only for keyboard-lock failure after fullscreen succeeded.
+        this.update(this.fullscreen ? 'partial' : 'idle', this.fullscreen
+          ? 'The browser did not allow keyboard lock.'
+          : 'The browser did not allow fullscreen.');
         this.onFocus();
       }
     } finally {

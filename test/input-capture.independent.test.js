@@ -42,8 +42,9 @@ function key(s, type, name, which, extras = {}) {
 
 test('independent: fullscreen denial never requests keyboard lock or reports locked', async () => {
   const { s, counts } = await fixture({ fullscreen: async () => { throw Error('fullscreen denied'); } });
-  await s.inputCapture.enter(); assert.equal(counts.requests, 1, 'plain fullscreen retry is reserved for NotSupportedError'); assert.equal(counts.locks, 0); assert.equal(s.inputCapture.state, 'partial');
-  assert.match(s.captureStatus.textContent, /fullscreen or keyboard lock/i); assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/i);
+  await s.inputCapture.enter(); assert.equal(counts.requests, 1, 'plain fullscreen retry is reserved for NotSupportedError'); assert.equal(counts.locks, 0); assert.equal(s.inputCapture.state, 'idle');
+  assert.equal(s.inputCapture.requested, false); assert.equal(s.captureButton.hidden, false, 'Capture input remains available to retry');
+  assert.match(s.captureStatus.textContent, /fullscreen/i); assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/i);
 });
 test('independent: capture before a rendered desktop is a no-op', async () => {
   const { s, counts } = await fixture({ connected: false });

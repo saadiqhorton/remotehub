@@ -165,9 +165,10 @@ export async function rdpPreflight({ host, settings, savePin, probe = probeRdpCe
 // Argument names are libguac-client-vnc's (`color-depth`, `compress-level`, `enable-audio`).
 export function vncParameters(settings = {}, overrides = {}) {
   const params = { 'color-depth': '16', 'compress-level': '3', 'enable-audio': 'false' };
-  if (settings.colorDepth) params['color-depth'] = String(settings.colorDepth);              // 8|16|24|32
-  if (settings.vncCompression) params['compress-level'] = String(settings.vncCompression); // 0-9
-  if (settings.vncQuality) params['quality-level'] = String(settings.vncQuality);            // 0-9 lossy, off by default
-  for (const [k, v] of Object.entries(overrides)) if (v != null && v !== '') params[k] = String(v);
+  const assigned = (value) => value != null && value !== '';
+  if (assigned(settings.colorDepth)) params['color-depth'] = String(settings.colorDepth);              // 8|16|24|32
+  if (assigned(settings.vncCompression)) params['compress-level'] = String(settings.vncCompression); // 0-9
+  if (assigned(settings.vncQuality)) params['quality-level'] = String(settings.vncQuality);            // 0-9 lossy, off by default
+  for (const [k, v] of Object.entries(overrides)) if (assigned(v)) params[k] = String(v);
   return params;
 }

@@ -343,6 +343,10 @@ test('vnc params: per-host settings override defaults', () => {
   assert.equal(tuned['color-depth'], '24');
   assert.equal(tuned['compress-level'], '9');
   assert.equal(tuned['quality-level'], '6');
+  const zero = connectionParameters({ address: 'h' }, { protocol: 'vnc', port: 5900, vncCompression: 0, vncQuality: 0 }, {});
+  assert.equal(zero['compress-level'], '0', '0 disables compression');
+  assert.equal(zero['quality-level'], '0', '0 is the lowest lossy quality');
+  assert.equal(zero['color-depth'], '16', 'unset color depth keeps the default');
 });
 
 test('vnc params: REMOTEHUB_VNC_* env overrides win over settings and defaults', () => {
