@@ -156,3 +156,19 @@ export async function rdpPreflight({ host, settings, savePin, probe = probeRdpCe
   }
   return rdpParameters(settings, { certFingerprint: observed });
 }
+
+// guacd VNC performance defaults (Apache Guacamole configuration reference,
+// https://guacamole.apache.org/doc/gug/configuring-guacamole.html). Lower color depth and
+// compress-level cut the screen data guacd and the VNC server must encode/transfer,
+// which is the main driver of input-to-display lag on animated desktops (e.g. Hyprland).
+// Server-side only: settings/per-env values, never browser-supplied (SAA-352 model).
+// Argument names are libguac-client-vnc's (`color-depth`, `compress-level`, `enable-audio`).
+export function vncParameters(settings = {}, overrides = {}) {
+  const params = { 'color-depth': '16', 'compress-level': '3', 'enable-audio': 'false' };
+  const assigned = (value) => value != null && value !== '';
+  if (assigned(settings.colorDepth)) params['color-depth'] = String(settings.colorDepth);              // 8|16|24|32
+  if (assigned(settings.vncCompression)) params['compress-level'] = String(settings.vncCompression); // 0-9
+  if (assigned(settings.vncQuality)) params['quality-level'] = String(settings.vncQuality);            // 0-9 lossy, off by default
+  for (const [k, v] of Object.entries(overrides)) if (assigned(v)) params[k] = String(v);
+  return params;
+}

@@ -9,7 +9,7 @@ import { httpClient, startTestApp } from './helpers/app-harness.js';
 /** SAA-352: the browser may turn RDP resizing OFF (fixed=1); nothing else changes. */
 
 const RDP_ARGS = ['VERSION_1_5_0', 'hostname', 'port', 'username', 'resize-method', 'ignore-cert', 'security'];
-const VNC_ARGS = ['VERSION_1_5_0', 'hostname', 'port', 'password'];
+const VNC_ARGS = ['VERSION_1_5_0', 'hostname', 'port', 'password', 'color-depth', 'compress-level', 'enable-audio'];
 
 async function setup(protocol) {
   const argNames = protocol === 'rdp' ? RDP_ARGS : VNC_ARGS;
@@ -110,5 +110,8 @@ test('VNC with fixed=1: connect values are identical to VNC without it (no resiz
     assert.equal(fixed['resize-method'], undefined);
     assert.equal(fixed.hostname, '10.9.8.7');
     assert.equal(fixed.port, '5909');
+    assert.equal(fixed['color-depth'], '16');
+    assert.equal(fixed['compress-level'], '3');
+    assert.equal(fixed['enable-audio'], 'false');
   } finally { await s.stop(); }
 });

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
-import { InstructionStream, browserSize, connectionParameters, encode, publicDesktopSettings, validateDesktopSettings } from '../server/desktop-bridge.js';
+import { InstructionStream, browserSize, connectionParameters, encode, publicDesktopSettings, validateDesktopSettings, vncEnvOverrides } from '../server/desktop-bridge.js';
+import { vncParameters } from '../server/rdp.js';
 import { startFakeGuacdSession } from './helpers/fake-guacd-session.js';
 import { httpClient, startTestApp } from './helpers/app-harness.js';
 
@@ -9,8 +10,8 @@ import { httpClient, startTestApp } from './helpers/app-harness.js';
 
 const SECRET = 'vnc-Secret-Pw-42';
 
-async function setup({ enabled = true, mode = 'ok', timeouts, extra = {} } = {}) {
-  const fake = await startFakeGuacdSession({ mode });
+async function setup({ enabled = true, mode = 'ok', timeouts, extra = {}, argNames } = {}) {
+  const fake = await startFakeGuacdSession(argNames ? { mode, argNames } : { mode });
   const logs = [];
   const t = await startTestApp({
     guacd: { enabled, host: '127.0.0.1', port: fake.port, protocol: 'vnc', timeoutMs: 500, cacheMs: 0 },
@@ -65,7 +66,7 @@ test('settings: validation, password kept server-side, public view hides it; par
 });
 
 test('authenticated desktop: handshake uses server-held host params, relays frames both ways, no secrets leak', async () => {
-  const s = await setup();
+  const s = await setup({ argNames: ['VERSION_1_5_0', 'hostname', 'port', 'password', 'color-depth', 'compress-level', 'enable-audio'] });
   try {
     const refused = await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { protocol: 'vnc', port: 5909, password: SECRET } });
     assert.equal(refused.status, 400, 'a password in the settings body is rejected');
@@ -85,7 +86,7 @@ test('authenticated desktop: handshake uses server-held host params, relays fram
     assert.deepEqual(log[0], ['select', 'vnc']);
     assert.deepEqual(log[1], ['size', '800', '600', '96']);
     assert.deepEqual(log[2], ['audio', 'audio/L8', 'audio/L16'], 'handshake offers the sound formats the browser plays');
-    assert.deepEqual(log[5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', SECRET]);
+    assert.deepEqual(log[5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', SECRET, '16', '3', 'false'], 'VNC performance defaults ride the connect frame');
     c.ws.send(encode('disconnect'));
     assert.equal((await c.closed).code, 1000);
     await new Promise((r) => setTimeout(r, 100));
@@ -96,7 +97,7 @@ test('authenticated desktop: handshake uses server-held host params, relays fram
     // A second connection must supply its own password; the first one was not kept.
     const again = connectWs(s.t, `?hostId=${s.host.id}`, s.client.cookie, s.t.origin, { password: '' });
     await again.until(() => again.instructions.some((i) => i[0] === 'ready'));
-    assert.deepEqual(s.fake.received[1][5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', ''], 'no remembered password');
+    assert.deepEqual(s.fake.received[1][5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', '', '16', '3', 'false'], 'no remembered password');
     again.ws.close();
   } finally { await s.stop(); }
 });
@@ -322,4 +323,53 @@ test('SAA-346 watchdog: real guacd silence still closes with 4503 and logs what 
     assert.match(line, /last sync\); browser last sync \d+ms ago/);
     assert.ok(!s.logs.join('\n').includes(SECRET));
   } finally { await s.stop(); }
+});
+
+
+// VNC performance parameters: defaults cut encode/transfer cost on animated desktops;
+// server-side only (settings or REMOTEHUB_VNC_* env), never browser-supplied.
+test('vnc params: performance defaults are sent to guacd', () => {
+  const vnc = validateDesktopSettings({ protocol: 'vnc' });
+  const params = connectionParameters({ address: '10.0.0.9' }, vnc, { password: 'p' });
+  assert.equal(params.hostname, '10.0.0.9');
+  assert.equal(params['color-depth'], '16');
+  assert.equal(params['compress-level'], '3');
+  assert.equal(params['enable-audio'], 'false');
+  assert.equal(params['quality-level'], undefined, 'lossy quality stays off by default');
+});
+
+test('vnc params: per-host settings override defaults', () => {
+  const tuned = connectionParameters({ address: 'h' }, { protocol: 'vnc', port: 5900, colorDepth: 24, vncCompression: 9, vncQuality: 6 }, {});
+  assert.equal(tuned['color-depth'], '24');
+  assert.equal(tuned['compress-level'], '9');
+  assert.equal(tuned['quality-level'], '6');
+  const zero = connectionParameters({ address: 'h' }, { protocol: 'vnc', port: 5900, vncCompression: 0, vncQuality: 0 }, {});
+  assert.equal(zero['compress-level'], '0', '0 disables compression');
+  assert.equal(zero['quality-level'], '0', '0 is the lowest lossy quality');
+  assert.equal(zero['color-depth'], '16', 'unset color depth keeps the default');
+});
+
+test('vnc params: REMOTEHUB_VNC_* env overrides win over settings and defaults', () => {
+  const env = { REMOTEHUB_VNC_COLOR_DEPTH: '8', REMOTEHUB_VNC_QUALITY: '5', REMOTEHUB_VNC_COMPRESSION: '1' };
+  assert.deepEqual(vncEnvOverrides(env), { 'color-depth': '8', 'quality-level': '5', 'compress-level': '1' });
+  const params = vncParameters(validateDesktopSettings({ protocol: 'vnc' }), vncEnvOverrides(env));
+  assert.equal(params['color-depth'], '8');
+  assert.equal(params['quality-level'], '5');
+  assert.equal(params['compress-level'], '1');
+  const settings = { protocol: 'vnc', port: 5900, colorDepth: 24, vncCompression: 9, vncQuality: 6 };
+  const overSettings = vncParameters(settings, vncEnvOverrides(env));
+  assert.equal(overSettings['color-depth'], '8', 'env wins over per-host settings');
+  assert.equal(overSettings['compress-level'], '1');
+  assert.equal(overSettings['quality-level'], '5');
+  assert.deepEqual(vncEnvOverrides({}), {});
+  assert.equal(vncParameters(validateDesktopSettings({ protocol: 'vnc' }), vncEnvOverrides({}))['color-depth'], '16');
+});
+
+test('vnc params: RDP connect params stay on the RDP set', () => {
+  const rdp = connectionParameters({ address: 'h' }, validateDesktopSettings({ protocol: 'rdp', ignoreCert: true }), {});
+  assert.equal(rdp['color-depth'], undefined);
+  assert.equal(rdp['compress-level'], undefined);
+  assert.equal(rdp['enable-audio'], undefined);
+  assert.equal(rdp['disable-audio'], 'false');
+  assert.equal(rdp['resize-method'], 'display-update');
 });

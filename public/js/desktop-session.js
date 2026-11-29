@@ -179,7 +179,6 @@ export class DesktopSession {
         el('div', { class: 'overlay-actions' }, this.trustCertButton, this.closeButton)));
     this.captureButton = el('button', { type: 'button', class: 'btn desktop-capture', onclick: () => this.inputCapture.enter() }, 'Capture input');
     this.releaseCaptureButton = el('button', { type: 'button', class: 'btn desktop-release-capture', hidden: true, onclick: () => this.inputCapture.exit() }, 'Release input');
-    this.fullscreenCaptureButton = el('button', { type: 'button', class: 'btn desktop-fullscreen-capture', hidden: true, onclick: () => this.inputCapture.enter({ fullscreen: true }) }, 'Full-screen capture');
     this.captureStatus = el('span', { class: 'desktop-capture-status', role: 'status', 'aria-live': 'polite' });
     this.modifierProfileSelect = el('select', { class: 'desktop-modifier-profile', 'aria-label': 'Remote Win or Command key', onchange: () => {
       this.releaseInput(); // Release the old mapping before changing the meaning of a held key.
@@ -196,7 +195,7 @@ export class DesktopSession {
     this.toolbar = el('div', { class: 'desktop-toolbar', onmouseenter: () => { this.toolbarHovered = true; this.revealToolbar(); },
       onmouseleave: () => { this.toolbarHovered = false; this.hideToolbarSoon(TOOLBAR_LEAVE_MS); },
       onfocusin: () => this.revealToolbar(), onfocusout: () => this.hideToolbarSoon(TOOLBAR_LEAVE_MS) },
-      this.captureStatus, this.modifierProfileLabel, this.soundButton, this.captureButton, this.fullscreenCaptureButton, this.releaseCaptureButton, this.disconnectButton);
+      this.captureStatus, this.modifierProfileLabel, this.soundButton, this.captureButton, this.releaseCaptureButton, this.disconnectButton);
     this.viewport = el('div', { class: 'desktop-viewport' }, this.canvas);
     this.pane = el('div', { class: 'pane desktop-pane bracketed', role: 'tabpanel', id: `pane-${this.id}`, tabindex: '-1', 'data-state': 'idle' },
       this.viewport, this.toolbarHandle, this.toolbar, this.overlay);
@@ -1165,8 +1164,6 @@ export class DesktopSession {
     this.releaseCaptureButton.hidden = !capture.requested;
     // Capture changes the scale rule (it may upscale), not the remote size.
     if (capture.requested !== this.captureWasRequested) { this.captureWasRequested = capture.requested; this.applyScale(); }
-    this.fullscreenCaptureButton.hidden = this.state !== 'ready' || capture.requested;
-    this.fullscreenCaptureButton.disabled = capture.pending;
     this.modifierProfileLabel.hidden = this.state !== 'ready';
     // Sound: RDP desktops send it; another desktop shows the toggle once it does.
     // Every desktop can have sound (RDP or the agent), so its place is always reserved.
@@ -1180,7 +1177,7 @@ export class DesktopSession {
     this.captureStatus.textContent = this.captureStatus.title = capture.state === 'locked'
       ? 'Keyboard lock active. Some system shortcuts may still act locally.' + exit
       : capture.state === 'partial'
-        ? 'Partial capture. ' + capture.detail + ' System shortcuts may act locally.' + exit
+        ? capture.detail + exit
         : capture.state === 'entering'
           ? 'Requesting input capture…' + exit
           : (capture.detail || (this.state === 'ready' ? 'Capture input to send more shortcuts to this desktop.' : ''));

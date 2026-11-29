@@ -38,7 +38,7 @@ async function ready({ lock = async () => {} } = {}) {
   return { s, t, sizeCount };
 }
 
-test('windowed capture follows a viewport change (e.g. browser full screen) instead of letterboxing', async () => {
+test('Capture input follows a viewport change instead of letterboxing', async () => {
   const { s, t, sizeCount } = await ready();
   await s.inputCapture.enter();
   assert.equal(t.ops('size').length, sizeCount, 'entering capture alone sends no size');
@@ -56,7 +56,7 @@ test('windowed capture follows a viewport change (e.g. browser full screen) inst
 
 test('fullscreen capture resizes the remote to fill the screen, then restores on exit', async () => {
   const { s, t, sizeCount } = await ready();
-  await s.inputCapture.enter({ fullscreen: true });
+  await s.inputCapture.enter();
   assert.equal(document.fullscreenElement, s.pane);
   assert.equal(s.isFullscreen, true);
   s.viewport.clientWidth = 1920; s.viewport.clientHeight = 1040;
@@ -78,7 +78,7 @@ test('fullscreen capture resizes the remote to fill the screen, then restores on
 test('fullscreen capture on a computer that refused resizing scales locally only', async () => {
   const { s, t, sizeCount } = await ready();
   s.fixedSize = { width: 800, height: 600 };
-  await s.inputCapture.enter({ fullscreen: true });
+  await s.inputCapture.enter();
   s.viewport.clientWidth = 1920; s.viewport.clientHeight = 1080;
   s.fit();
   assert.equal(t.ops('size').length, sizeCount);
@@ -100,19 +100,19 @@ test('capture scaling maps local pointer coordinates to remote units', async () 
   assert.equal(t.ops('mouse').length, before + 1);
 });
 
-test('windowed capture states are truthful', async () => {
+test('fullscreen capture lock failures are reported', async () => {
   const { s } = await ready({ lock: async () => { throw Error('denied'); } });
   await s.inputCapture.enter();
   assert.equal(s.inputCapture.state, 'partial');
-  assert.match(s.captureStatus.textContent, /Partial capture/);
-  assert.match(s.captureStatus.textContent, /System shortcuts may act locally/);
+  assert.match(s.captureStatus.textContent, /keyboard lock/i);
+  assert.doesNotMatch(s.captureStatus.textContent, /system shortcuts may act locally/i);
 });
 
 test('full screen floats the toolbar: shown on entry, hidden after, kept open while in use', async () => {
   const { s } = await ready();
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    await s.inputCapture.enter({ fullscreen: true });
+    await s.inputCapture.enter();
     assert.equal(s.pane.getAttribute('data-toolbar'), 'shown', 'controls and exit hint shown on entry');
     assert.equal(s.toolbarHandle.getAttribute('aria-expanded'), 'true');
     mock.timers.tick(TOOLBAR_INTRO_MS);

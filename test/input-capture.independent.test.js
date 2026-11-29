@@ -42,8 +42,9 @@ function key(s, type, name, which, extras = {}) {
 
 test('independent: fullscreen denial never requests keyboard lock or reports locked', async () => {
   const { s, counts } = await fixture({ fullscreen: async () => { throw Error('fullscreen denied'); } });
-  await s.inputCapture.enter({ fullscreen: true }); assert.equal(counts.locks, 0); assert.equal(s.inputCapture.state, 'partial');
-  assert.match(s.captureStatus.textContent, /partial/i); assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/i);
+  await s.inputCapture.enter(); assert.equal(counts.requests, 1, 'plain fullscreen retry is reserved for NotSupportedError'); assert.equal(counts.locks, 0); assert.equal(s.inputCapture.state, 'idle');
+  assert.equal(s.inputCapture.requested, false); assert.equal(s.captureButton.hidden, false, 'Capture input remains available to retry');
+  assert.match(s.captureStatus.textContent, /fullscreen/i); assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/i);
 });
 test('independent: capture before a rendered desktop is a no-op', async () => {
   const { s, counts } = await fixture({ connected: false });
@@ -52,7 +53,7 @@ test('independent: capture before a rendered desktop is a no-op', async () => {
 for (const event of ['blur', 'pagehide', 'hidden', 'hide', 'disconnect', 'dispose']) {
   test(`independent: ${event} during pending fullscreen cancels late fullscreen and lock`, async () => {
     const fs = deferred(); const { s, counts, windowEvent } = await fixture({ fullscreen: () => fs.promise });
-    const entry = s.inputCapture.enter({ fullscreen: true }); await tick();
+    const entry = s.inputCapture.enter(); await tick();
     if (event === 'hidden') { document.hidden = true; document.dispatch('visibilitychange'); }
     else if (['hide', 'disconnect', 'dispose'].includes(event)) s[event](); else windowEvent(event);
     fs.resolve(); await entry; await tick();
@@ -72,7 +73,7 @@ for (const outcome of ['resolve', 'reject']) {
 test('independent: repeated capture action during entry issues one permission request', async () => {
   const lock = deferred(); const { s, counts } = await fixture({ lock: () => lock.promise });
   const first = s.inputCapture.enter(); await tick(); const second = s.inputCapture.enter(); await tick();
-  assert.equal(counts.requests, 0); assert.equal(counts.locks, 1); lock.resolve(); await Promise.all([first, second]); assert.equal(s.inputCapture.state, 'locked');
+  assert.equal(counts.requests, 1); assert.equal(counts.locks, 1); lock.resolve(); await Promise.all([first, second]); assert.equal(s.inputCapture.state, 'locked');
 });
 for (const [location, which, sym] of [[1, 91, '65511'], [2, 92, '65512']]) {
   test(`independent: Meta location ${location} tap completes and held chord releases once`, async () => {
