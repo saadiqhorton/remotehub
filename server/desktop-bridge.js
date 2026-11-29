@@ -30,7 +30,7 @@
 // once, then the reference is dropped. It is never logged, stored or sent back.
 
 import net from 'node:net';
-import { RDP_CLOSE, isFingerprint, rdpParameters } from './rdp.js';
+import { RDP_CLOSE, isFingerprint, rdpParameters, vncParameters } from './rdp.js';
 import { ValidationError, validatePort } from './validate.js';
 
 export const DESKTOP_CLOSE = Object.freeze({ NORMAL: 1000, REMOTE_ERROR: 1011, AUTH: 4401, ORIGIN: 4403, UNAVAILABLE: 4404, ...RDP_CLOSE, BACKEND_LOST: 4502, BACKEND_DOWN: 4503 });
@@ -177,8 +177,20 @@ export function browserFixedSize(searchParams) { return searchParams.get('fixed'
 
 // Per-protocol server-held parameters. SAA-304 extends the rdp entry; the bridge itself
 // is protocol-agnostic and just answers guacd's `args` list from this map.
+// guacd VNC tuning can be overridden server-side via env; never from the browser (SAA-352).
+export function vncEnvOverrides(env = process.env) {
+  const allowed = {
+    REMOTEHUB_VNC_COLOR_DEPTH: 'color-depth',
+    REMOTEHUB_VNC_QUALITY: 'quality-level',
+    REMOTEHUB_VNC_COMPRESSION: 'compress-level',
+  };
+  const out = {};
+  for (const [envKey, target] of Object.entries(allowed)) if (env[envKey]) out[target] = env[envKey];
+  return out;
+}
+
 export const PROTOCOL_PARAMS = {
-  vnc: () => ({}),
+  vnc: (settings) => vncParameters(settings, vncEnvOverrides()), // see server/rdp.js
   rdp: (settings) => rdpParameters(settings), // SAA-304: see server/rdp.js
 };
 

@@ -29,15 +29,17 @@ async function ready({ lock = async () => {}, fullscreen = true } = {}) {
 }
 const key = (s, type, name, which, extras = {}) => s.canvas.dispatchEvent({ type, key: name, which, keyCode: which, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, stopImmediatePropagation() {}, ...extras });
 
-test('default capture is windowed and lock state follows resolved request', async () => {
+test('Capture input requests fullscreen and lock state follows resolved request', async () => {
   const pending = deferred();
   const { s, counts } = await ready({ lock: () => pending.promise });
   assert.equal(counts().fullscreenRequests, 0);
   assert.ok(s.captureButton, 'ready desktop offers explicit input capture');
   const entry = s.inputCapture.enter();
+  assert.equal(counts().fullscreenRequests, 1);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(document.fullscreenElement, null);
+  assert.equal(document.fullscreenElement, s.pane);
   assert.equal(s.inputCapture.state, 'entering');
+  assert.equal(s.inputCapture.fullscreen, true, 'fullscreen ownership is set before Keyboard Lock resolves');
   assert.equal(s.releaseCaptureButton.hidden, false, 'cancel remains available while requesting');
   assert.equal(s.toolbar.parentNode, s.pane);
   pending.resolve(); await entry;
@@ -55,7 +57,7 @@ for (const options of [{ lock: null }, { lock: async () => { throw new Error('de
     assert.ok(s.inputCapture, 'desktop exposes supported capture controller');
     await s.inputCapture.enter();
     assert.equal(s.inputCapture.state, 'partial');
-    assert.match(s.captureStatus.textContent, /Partial capture/);
+    assert.match(s.captureStatus.textContent, /fullscreen or keyboard lock|keyboard lock/i);
     assert.doesNotMatch(s.captureStatus.textContent, /Keyboard lock active/);
   });
 }
@@ -76,7 +78,7 @@ for (const exit of ['blur', 'hidden', 'fullscreen', 'hide', 'disconnect']) {
   test(`${exit} exits capture and releases held input`, async () => {
     const { s, t, windowEvent } = await ready();
     assert.ok(s.inputCapture, 'desktop exposes supported capture controller');
-  await s.inputCapture.enter({ fullscreen: true });
+  await s.inputCapture.enter();
     s.keyboard.press(65507); s.keyboard.press(97);
     s.mouse.press('left');
     if (exit === 'blur') windowEvent('blur');
@@ -95,22 +97,19 @@ for (const exit of ['blur', 'hidden', 'fullscreen', 'hide', 'disconnect']) {
 test('exit while lock is pending cannot resurrect capture', async () => {
   const pending = deferred(); const { s, counts } = await ready({ lock: () => pending.promise });
   assert.ok(s.inputCapture, 'desktop exposes supported capture controller');
-  const entry = s.inputCapture.enter({ fullscreen: true }); await new Promise((resolve) => setImmediate(resolve));
+  const entry = s.inputCapture.enter(); await new Promise((resolve) => setImmediate(resolve));
   s.inputCapture.exit(); pending.resolve(); await entry;
   assert.equal(s.inputCapture.state, 'idle');
   assert.equal(document.fullscreenElement, null);
   assert.ok(counts().unlocks >= 1);
 });
 
-test('losing fullscreen does not exit windowed capture', async () => {
+test('losing fullscreen ends capture', async () => {
   const { s } = await ready();
   await s.inputCapture.enter();
-  document.fullscreenElement = s.pane;
-  document.dispatch('fullscreenchange');
-  assert.equal(s.inputCapture.state, 'locked');
   document.fullscreenElement = null;
   document.dispatch('fullscreenchange');
-  assert.equal(s.inputCapture.state, 'locked');
+  assert.equal(s.inputCapture.state, 'idle');
 });
 
 test('full-screen capture falls back when keyboardLock option is unsupported', async () => {
@@ -126,7 +125,7 @@ test('full-screen capture falls back when keyboardLock option is unsupported', a
     document.fullscreenElement = s.pane;
     document.dispatch('fullscreenchange');
   };
-  await s.inputCapture.enter({ fullscreen: true });
+  await s.inputCapture.enter();
   assert.equal(calls, 2, 'retry plain fullscreen after NotSupportedError');
   assert.equal(document.fullscreenElement, s.pane);
   assert.equal(s.inputCapture.state, 'locked');
@@ -134,7 +133,7 @@ test('full-screen capture falls back when keyboardLock option is unsupported', a
 
 test('full-screen capture without keyboard lock stays partial and exits on fullscreen loss', async () => {
   const { s } = await ready({ lock: null });
-  await s.inputCapture.enter({ fullscreen: true });
+  await s.inputCapture.enter();
   assert.equal(document.fullscreenElement, s.pane);
   assert.equal(s.inputCapture.state, 'partial');
   document.fullscreenElement = null;
@@ -142,17 +141,15 @@ test('full-screen capture without keyboard lock stays partial and exits on fulls
   assert.equal(s.inputCapture.state, 'idle');
 });
 
-test('toolbar shows windowed and full-screen capture controls appropriately', async () => {
+test('toolbar offers one Capture input control and Release input while captured', async () => {
   const { s } = await ready();
-  assert.equal(s.captureButton.hidden, false, 'windowed capture is offered when ready');
-  assert.equal(s.fullscreenCaptureButton.hidden, false, 'full-screen capture is offered when ready');
+  assert.equal(s.captureButton.hidden, false, 'Capture input is offered when ready');
+  assert.equal(s.fullscreenCaptureButton, undefined, 'there is no separate fullscreen control');
   await s.inputCapture.enter();
-  assert.equal(s.captureButton.hidden, true, 'capture entry hides the windowed button');
-  assert.equal(s.fullscreenCaptureButton.hidden, true, 'capture entry hides the full-screen button');
+  assert.equal(s.captureButton.hidden, true, 'capture entry hides Capture input');
   assert.equal(s.releaseCaptureButton.hidden, false, 'release stays available while captured');
   s.inputCapture.exit();
   assert.equal(s.captureButton.hidden, false);
-  assert.equal(s.fullscreenCaptureButton.hidden, false);
 });
 for (const [location, keyCode, superSym] of [[1, 91, '65515'], [2, 92, '65516']]) {
   test(`captured physical Meta ${location} presses Super immediately and releases once`, async () => {

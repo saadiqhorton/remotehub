@@ -42,6 +42,26 @@ hosts, and trusted SSH host keys. Docker is not required on target computers. Se
 [`deploy/README.md`](deploy/README.md#one-command-docker-compose-deployment-hosting-computer)
 for configuration, health checks, persistence, and the follow-on milestone sequence.
 
+### VNC desktop performance
+
+VNC desktop sessions ship tuned for responsiveness on animated desktops (e.g. compositors like
+Hyprland): guacd is told to use 16-bit color, compression level 3, and no VNC audio
+([Apache Guacamole configuration reference](https://guacamole.apache.org/doc/gug/configuring-guacamole.html)).
+To tune or restore previous behavior, set these server-side environment variables on the
+`remotehub` service (values are server-side only, never exposed to the browser):
+
+```yaml
+services:
+  remotehub:
+    environment:
+      REMOTEHUB_VNC_COLOR_DEPTH: "24"   # 8|16|24|32; 24 restores full color, 8 is fastest
+      REMOTEHUB_VNC_COMPRESSION: "0"    # 0-9; 0 disables compression
+      REMOTEHUB_VNC_QUALITY: "5"        # 0-9 lossy JPEG; unset keeps lossless-only
+```
+
+Then `docker compose up -d` to apply. Lower values reduce the screen data guacd and the VNC
+server must encode and send, which is the main driver of input-to-display lag.
+
 Open `http://localhost:8090`. On first run the server prints a **setup code** in its console (also saved to
 `data/SETUP-CODE.txt`). Enter it with a new owner password to create the account.
 
