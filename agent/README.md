@@ -3,8 +3,10 @@
 Cross-platform Rust agent for RemoteHub. It is the optional companion to the Node
 server: a small binary that can run as a **persistent** service on a host, or as a
 **temporary** helper uploaded for a single session. One codebase, one control
-protocol, two execution modes. Native desktop streaming is explicitly out of scope
-for this milestone.
+protocol, two execution modes. Native desktop streaming stays off on the product
+path (`capabilities.desktop.nativeStream` is always false). A Windows DXGI capture
+prototype (SAA-307) is in the agent for later measurement work; Desktop sessions
+still go through guacd.
 
 This crate is the foundation for the milestone tracked by SAA-280:
 
@@ -13,7 +15,7 @@ This crate is the foundation for the milestone tracked by SAA-280:
 | SAA-295 | Formalize and extend the versioned control protocol |
 | SAA-297 | Native filesystem watcher (`files.watch`) and true live file events |
 | SAA-299 | Temporary helper deployment over SSH/SFTP |
-| SAA-307 | Windows screen-capture prototype |
+| SAA-307 | Windows screen-capture prototype (DXGI; see [Desktop capture](#desktop-capture)) |
 
 ## Modes
 
@@ -35,6 +37,8 @@ wire (the `hello` event below).
 
 Requires a Rust toolchain. Outbound TLS (`wss://`) uses `rustls`, `ring`, and
 `webpki-roots`; the control protocol and inbound TCP listener stay dependency-free.
+Windows builds also pull the `windows` crate (DXGI / D3D11) as a target-specific
+dependency for the SAA-307 capture prototype. Linux and macOS do not.
 
 ```sh
 cd agent
@@ -163,6 +167,11 @@ operation passes one executable and argv, and anything else is rejected with `un
 | `shutdown` | — | Acknowledges, then stops the agent (any mode) |
 | `audio.start` | — | `{"mimetype":"audio/L16;rate=48000,channels=2"}`, then `audio` events; outbound connection only, advertised as `audio.capture` on Linux, macOS, and Windows; `unsupported` with the reason if no sound session runs |
 | `audio.stop` | — | `{"stopped":true\|false}`; the recorder is stopped. Disconnecting stops it too |
+| `desktop.capture.start` | optional `{"cursor":"include"\|"omit"}` | Prototype grab session; Windows DXGI or `unsupported_platform`. Not advertised in `hello.operations`. |
+| `desktop.capture.frame` | — | Metadata for one grab (pixels stay in-process) |
+| `desktop.capture.stop` | — | `{"stopped":true}` |
+| `desktop.capture.metrics` | — | Capture counters for the current session |
+| `desktop.capture.workload` | optional `frames`, `width`, `height`, `cursor` | FakeCapture harness; reproducible on every OS |
 | `desktopOffer`, `desktopAnswer`, `desktopIceCandidate`, `desktopClose` | — | Reserved: always `reserved` for now |
 
 Unsolicited events carry `"event"` instead of `"id"`: `hello` on connect, and
@@ -206,6 +215,23 @@ vouches for the surfaces it provides — it reports `terminal.ssh` and `files.sf
 false because those are SSH-transport features — so discovery (SAA-300) must merge
 this report into the host record rather than replace it.
 
+## Desktop capture
+
+SAA-307 adds a platform-agnostic `desktop` module. Shared code only sees
+`CaptureBackend`; Windows details stay behind `cfg(windows)`.
+
+| Platform | Backend | Notes |
+| --- | --- | --- |
+| Windows | DXGI Desktop Duplication (`desktop::windows`) | Cursor include/omit, resolution-change reinit, capture metrics |
+| Others | Stub | `desktop.capture.start` returns `unsupported_platform` |
+
+`capabilities.desktop.nativeStream` stays **false** on every platform. guacd remains
+the primary Desktop path. The browser Auto selector is unchanged. Native streaming
+is not turned on for real sessions until later measurement work (SAA-361, SAA-362).
+
+`desktop.capture.workload` uses FakeCapture so metrics are reproducible in CI on
+every OS; real DXGI metrics come from `desktop.capture.metrics` on Windows.
+
 ## Idle resource usage
 
 The agent is built to sit idle cheaply:
@@ -246,6 +272,7 @@ agent/
         ├── protocol.rs            # versioned envelope, handshake, ops
         ├── transport.rs           # newline-delimited JSON framing (stdio / TCP)
         ├── capabilities.rs        # versioned host capability model (SAA-285)
+        ├── desktop/               # capture abstraction + DXGI backend (SAA-307)
         ├── files.rs               # listing + root confinement for the Files surface
         ├── system.rs              # OS / arch / hostname / CPU info
         ├── lifecycle.rs           # startup, request loop, shutdown, both modes
