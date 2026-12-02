@@ -1,10 +1,15 @@
 // Server-side Desktop bridge (SAA-302): browser <-> RemoteHub <-> guacd.
 //
-// The browser opens /ws/desktop?hostId=&width=&height=&dpi= with its normal session
-// cookie (see public/js/desktop-tunnel.js in SAA-303). guacd is never reachable from
-// the browser: RemoteHub resolves the host's desktop settings (protocol, address,
-// port, credentials) from its own store, performs the Guacamole select/connect
-// handshake itself, and only then relays instructions in both directions.
+// The browser opens /ws/desktop?hostId=&width=&height=&dpi=&fixed=&pageTraceId=&traceId=
+// &attempt=&attemptCause= with its normal session cookie (see public/js/desktop-tunnel.js
+// in SAA-303). guacd is never reachable from the browser: RemoteHub resolves the host's
+// desktop settings (protocol, address, port, credentials) from its own store, performs
+// the Guacamole select/connect handshake itself, and only then relays instructions in
+// both directions.
+//
+// Of those query values, size/fixed change the session. pageTraceId/traceId/attempt/
+// attemptCause are validated, log-only diagnostics: they reach no guacd instruction and
+// appear only in RemoteHub log text (attachDesktop below).
 //
 // Close codes and refusals (the browser contract; same table in deploy/guacd.md and
 // public/js/desktop-tunnel.js):
