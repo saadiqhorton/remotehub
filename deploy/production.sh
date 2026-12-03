@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_path=$(git rev-parse --show-toplevel)
+# Guard production deploys: only a clean, up-to-date `main` checkout may change the
+# running stack. Anchored to this script, not the caller's $PWD, so running it by path
+# from inside another repository cannot guard and deploy that repository instead.
+repo_path=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && git rev-parse --show-toplevel)
 cd "$repo_path"
 
 branch_name=$(git branch --show-current)
@@ -19,7 +22,15 @@ git fetch --quiet origin main
 local_commit=$(git rev-parse HEAD)
 remote_commit=$(git rev-parse origin/main)
 if [[ "$local_commit" != "$remote_commit" ]]; then
-  printf 'Refusing production deploy: local main is %s but origin/main is %s. Fast-forward main first.\n' "$local_commit" "$remote_commit" >&2
+  behind=$(git rev-list --count HEAD..origin/main)
+  ahead=$(git rev-list --count origin/main..HEAD)
+  # An exact-SHA test catches both directions, so name the direction: "fast-forward"
+  # advice for a local commit ahead of origin loops forever.
+  if ((behind > 0)); then
+    printf 'Refusing production deploy: local main is %s commit(s) behind origin/main (%s). Run `git pull --ff-only origin main` first.\n' "$behind" "${remote_commit:0:12}" >&2
+  else
+    printf 'Refusing production deploy: local main has %s commit(s) not on origin/main (%s). Push or reset them before deploying.\n' "$ahead" "${local_commit:0:12}" >&2
+  fi
   exit 1
 fi
 

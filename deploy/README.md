@@ -11,6 +11,14 @@ it can change the running stack. Compose uses the fixed `remote-hub` project nam
 a checkout in another worktree cannot silently start a second stack against the same
 published port.
 
+Application state lives in the pinned volume `remote-hub_remotehub-data`, independent
+of the project name or checkout folder. Before the first deploy on an existing host,
+confirm that is the volume holding your data (`docker volume ls | grep remotehub-data`)
+and that `docker compose ls -a` reports the running stack as `remote-hub`. If an older
+checkout left the data under a differently named volume (for example
+`remotehub_remotehub-data`), move it before deploying:
+`docker run --rm -v OLD:/from -v remote-hub_remotehub-data:/to alpine sh -c 'cp -a /from/. /to/'`.
+
 After updating that checkout with `git switch main && git pull --ff-only origin main`,
 start or update the RemoteHub server and its compatible guacd build with:
 
@@ -51,8 +59,8 @@ make outbound connections to the authorized RDP/VNC targets. Do not add a `ports
 for guacd or route its port through a reverse proxy. SSH Terminal and SFTP Files continue
 to connect directly from RemoteHub to target machines.
 
-Application state (owner account, saved hosts, and trusted host keys) lives in the named
-`remotehub-data` volume and survives container rebuilds and `docker compose down`. Back up
+Application state (owner account, saved hosts, and trusted host keys) lives in the
+`remote-hub_remotehub-data` volume and survives container rebuilds and `docker compose down`. Back up
 that volume before moving the host. `docker compose down -v` deletes the volume and all
 saved state.
 

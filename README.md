@@ -34,10 +34,11 @@ npm start
 ### Run the full stack with Docker Compose
 
 On the computer hosting RemoteHub, install Docker Engine with the Compose plugin, then run
-`docker compose up --build -d --wait` from the repository root. Open <http://127.0.0.1:8090> and
+`bash deploy/production.sh` from the repository root. It refuses to deploy unless the checkout
+is on a clean, up-to-date `main`, then runs Compose. Open <http://127.0.0.1:8090> and
 retrieve the first-run owner setup code with `docker compose logs remotehub`. Compose starts
 the server and a pinned guacd build; guacd is reachable only on the private Compose network
-and has no published host port. The `remotehub-data` volume preserves the owner account,
+and has no published host port. The `remote-hub_remotehub-data` volume preserves the owner account,
 hosts, and trusted SSH host keys. Docker is not required on target computers. See
 [`deploy/README.md`](deploy/README.md#one-command-docker-compose-deployment-hosting-computer)
 for configuration, health checks, persistence, and the follow-on milestone sequence.

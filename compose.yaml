@@ -87,3 +87,7 @@ networks:
 
 volumes:
   remotehub-data:
+    # Pinned so saved state never depends on the project or checkout folder name.
+    # This is the name the live install already uses (verified with
+    # `docker volume ls` on the host); anything else starts against an empty volume.
+    name: remote-hub_remotehub-data
