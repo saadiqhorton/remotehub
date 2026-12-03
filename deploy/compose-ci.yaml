@@ -1,5 +1,14 @@
-# CI-only: let the server and guacd reach SSH/VNC/RDP fixtures started on the Linux runner.
-# Production deployments should use target machine addresses directly.
+# CI-only overlay. Do not use on a production host.
+#
+# Selects project `remotehub-ci` and volume `remotehub-ci_remotehub-data` so a
+# checkout, `COMPOSE_PROJECT_NAME`, or `docker compose down -v` cannot attach to
+# or delete the live volume `remote-hub_remotehub-data`.
+#
+# Also lets the server and guacd reach SSH/VNC/RDP fixtures started on the Linux
+# runner via host.docker.internal. Production deployments should use target
+# machine addresses directly.
+name: remotehub-ci
+
 services:
   remotehub:
     extra_hosts:
@@ -7,3 +16,7 @@ services:
   guacd:
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+volumes:
+  remotehub-data:
+    name: remotehub-ci_remotehub-data
