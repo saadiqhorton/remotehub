@@ -63,9 +63,10 @@ export const config = {
   helperDir: process.env.HELPER_DIR ? path.resolve(ROOT, process.env.HELPER_DIR) : null,
   // guacd sidecar for Desktop (SAA-301). Off unless GUACD_ENABLED=1; see deploy/guacd.md.
   guacd: guacdConfigFromEnv(process.env),
-  // SAA-306: extra ports desktop discovery probes, besides each protocol's default and the
-  // owner-saved port (e.g. DESKTOP_DISCOVERY_PORTS=vnc=5901), and the defaults themselves
-  // (DESKTOP_DISCOVERY_DEFAULT_PORTS, normally rdp=3389,vnc=5900). See deploy/guacd.md.
+  // SAA-306 / SAA-350: extra ports desktop discovery probes besides the owner-saved or
+  // entered desktop port (e.g. DESKTOP_DISCOVERY_PORTS=vnc=5901). Protocol defaults
+  // (DESKTOP_DISCOVERY_DEFAULT_PORTS, normally rdp=3389,vnc=5900) are used only when the
+  // owner has not set a port. See deploy/guacd.md.
   discoveryPorts: parseDiscoveryPorts(process.env.DESKTOP_DISCOVERY_PORTS),
   discoveryDefaultPorts: { ...DISCOVERY_DEFAULT_PORTS, ...parseDiscoveryPorts(process.env.DESKTOP_DISCOVERY_DEFAULT_PORTS, 'DESKTOP_DISCOVERY_DEFAULT_PORTS') },
 };

@@ -82,6 +82,9 @@ export function hostDesktopBackends(host, supported = {}, { guacdEnabled = true 
     capabilities: host?.effectiveCapabilities ?? host?.capabilities ?? {},
     guacdProtocols: supported,
     guacdEnabled,
-    saved: host?.desktop?.protocol ? { protocol: host.desktop.protocol, port: host.desktop.port } : null,
+    saved: {
+      ...(host?.desktop?.protocol ? { protocol: host.desktop.protocol, port: host.desktop.port } : {}),
+      ...(Number.isInteger(host?.desktopPort) ? { desktopPort: host.desktopPort } : {}),
+    },
   });
 }

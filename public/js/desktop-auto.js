@@ -66,7 +66,11 @@ export function desktopBackends({ discovery = {}, capabilities = {}, guacdProtoc
     else if (!guacdEnabled || guacdProtocols?.[backend] === false) reason = DESKTOP_NOT_SET_UP_HERE;
     const available = offered && !reason;
     const port = found?.available === true && Number.isInteger(found.port) ? found.port : (saved?.protocol === backend ? saved.port ?? null : null);
-    const unconfirmed = available && found?.available === true && !(saved?.protocol === backend && saved.port === found.port);
+    const knownPorts = [
+      saved?.protocol === backend && Number.isInteger(saved.port) ? saved.port : null,
+      Number.isInteger(saved?.desktopPort) ? saved.desktopPort : null,
+    ].filter((p) => Number.isInteger(p));
+    const unconfirmed = available && found?.available === true && !knownPorts.includes(found.port);
     const note = unconfirmed ? 'found; you’ll be asked to confirm before first use' : '';
     return { backend, available, selectable: available, insecure: false, unconfirmed, port, note, source, reason };
   });

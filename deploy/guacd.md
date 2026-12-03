@@ -237,11 +237,13 @@ RemoteHub decides which desktop backends a host offers by **probing**, never by 
   A VNC server that **refuses** the check connection is reported **not available**.
 - **Native RemoteHub stream:** reported live by the RemoteHub agent when it is connected on that computer.
 
-**Which ports are probed:** every protocol is checked on all of these at the host's address:
+**Which ports are probed:** every protocol is checked on these at the host's address:
 
-1. the port the owner **saved** for that protocol on the host (if any);
+1. the port the owner **saved** for that protocol (`host.desktop.port`) and/or the **desktop port**
+   entered on the host form (`host.desktopPort`);
 2. `DESKTOP_DISCOVERY_PORTS`, server environment only, e.g. `DESKTOP_DISCOVERY_PORTS=vnc=5901,rdp=3390`;
-3. the protocol's **default**: RDP 3389, VNC 5900. You can change the defaults on the server with
+3. the protocol's **default** (RDP 3389, VNC 5900), **unless the owner entered a desktop port**
+   (`host.desktopPort`). You can change the defaults on the server with
    `DESKTOP_DISCOVERY_DEFAULT_PORTS` (same syntax), for example on a shared machine where those
    ports belong to someone else.
 
