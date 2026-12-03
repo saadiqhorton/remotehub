@@ -53,6 +53,7 @@ test('compose-clean-install workflow proves a real VNC session on Ubuntu and nev
   assert.match(yml, /-p remotehub-ci/);
   assert.match(yml, /deploy\/compose-ci\.yaml/);
   assert.match(yml, /EXPECT_DESKTOP=real/);
+  assert.match(yml, /DESKTOP_PROOF=saa351/);
   assert.match(yml, /DESKTOPS=vnc/);
   assert.match(yml, /VNC_ADDR=host\.docker\.internal/);
   assert.match(yml, /clean-install-browser\.mjs/);

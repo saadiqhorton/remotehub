@@ -119,7 +119,7 @@ jobs:
         run: |
           SSH_ADDR=host.docker.internal VNC_ADDR=host.docker.internal EXPECT_SECURE_COOKIE=false \
             VNC_MARKER_FILE="$HOME/vnchome/vnc-marker.txt" DESKTOPS=vnc \
-            EXPECT_DESKTOP=real BASE=http://127.0.0.1:8090 DATA_DIR=data \
+            EXPECT_DESKTOP=real DESKTOP_PROOF=saa351 BASE=http://127.0.0.1:8090 DATA_DIR=data \
             node test/scripts/clean-install-browser.mjs
 
       - name: Capture screenshots and sanitized logs
