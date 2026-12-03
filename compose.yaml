@@ -1,5 +1,8 @@
 # Starts the RemoteHub server and its pinned guacd build on the hosting computer.
 # Docker is not needed on any target computer.
+# Keep one Compose stack across checkouts; worktree-derived names can collide on port 8090.
+name: remote-hub
+
 services:
   remotehub:
     build:
@@ -84,3 +87,7 @@ networks:
 
 volumes:
   remotehub-data:
+    # Pinned so saved state never depends on the project or checkout folder name.
+    # This is the name the live install already uses (verified with
+    # `docker volume ls` on the host); anything else starts against an empty volume.
+    name: remote-hub_remotehub-data
