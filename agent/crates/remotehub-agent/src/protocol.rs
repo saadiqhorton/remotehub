@@ -22,6 +22,7 @@ use std::fmt;
 
 use crate::capabilities::Capabilities;
 use crate::config::{Mode, AGENT_NAME, AGENT_VERSION};
+use crate::desktop::CursorMode;
 use crate::json::Value;
 
 /// Breaking-change counter for the control protocol.
@@ -51,6 +52,14 @@ pub mod op {
     pub const AUDIO_STOP: &str = "audio.stop";
     /// Capability marker in `hello.operations`: this agent can capture sound here.
     pub const AUDIO_CAPTURE: &str = "audio.capture";
+
+    /// Prototype capture ops (SAA-307). They are not advertised in `hello.operations`
+    /// and do not turn `capabilities.desktop.nativeStream` on.
+    pub const DESKTOP_START: &str = "desktop.capture.start";
+    pub const DESKTOP_FRAME: &str = "desktop.capture.frame";
+    pub const DESKTOP_STOP: &str = "desktop.capture.stop";
+    pub const DESKTOP_METRICS: &str = "desktop.capture.metrics";
+    pub const DESKTOP_WORKLOAD: &str = "desktop.capture.workload";
 
     /// Reserved for native desktop signaling (SAA-307 and later). They parse, but
     /// the agent answers `reserved` until a desktop backend exists.
@@ -280,6 +289,12 @@ pub enum ClientMessage {
     /// Start streaming the computer's sound output (outbound connection only).
     AudioStart,
     AudioStop,
+    /// Prototype capture (SAA-307). Not a product Desktop session.
+    DesktopCaptureStart { cursor: CursorMode },
+    DesktopCaptureFrame,
+    DesktopCaptureStop,
+    DesktopCaptureMetrics,
+    DesktopCaptureWorkload { frames: u32, width: u32, height: u32, cursor: CursorMode },
 }
 
 fn string_param(params: &Value, key: &str) -> Result<String, ProtocolError> {
@@ -295,6 +310,27 @@ fn optional_string_param(params: &Value, key: &str, max_bytes: usize) -> Result<
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if value.len() <= max_bytes => Ok(Some(value.clone())),
         _ => Err(ProtocolError::with_code(code::INVALID_PARAMS, format!("params.{key} must be text no larger than {max_bytes} UTF-8 bytes"))),
+    }
+}
+
+fn cursor_param(params: &Value) -> Result<CursorMode, ProtocolError> {
+    match params.get("cursor") {
+        None | Some(Value::Null) => Ok(CursorMode::Include),
+        Some(Value::String(value)) => CursorMode::parse(value).ok_or_else(|| {
+            ProtocolError::with_code(code::INVALID_PARAMS, "params.cursor must be \"omit\" or \"include\"")
+        }),
+        _ => Err(ProtocolError::with_code(code::INVALID_PARAMS, "params.cursor must be \"omit\" or \"include\"")),
+    }
+}
+
+fn clamped_u32(params: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<u32, ProtocolError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default as u32),
+        Some(value) => value
+            .as_i64()
+            .filter(|number| *number >= min)
+            .map(|number| number.clamp(min, max) as u32)
+            .ok_or_else(|| ProtocolError::with_code(code::INVALID_PARAMS, format!("params.{key} must be an integer of at least {min}"))),
     }
 }
 
@@ -329,6 +365,16 @@ impl ClientMessage {
             op::HEARTBEAT => ClientMessage::Heartbeat,
             op::AUDIO_START => ClientMessage::AudioStart,
             op::AUDIO_STOP => ClientMessage::AudioStop,
+            op::DESKTOP_START => ClientMessage::DesktopCaptureStart { cursor: cursor_param(params)? },
+            op::DESKTOP_FRAME => ClientMessage::DesktopCaptureFrame,
+            op::DESKTOP_STOP => ClientMessage::DesktopCaptureStop,
+            op::DESKTOP_METRICS => ClientMessage::DesktopCaptureMetrics,
+            op::DESKTOP_WORKLOAD => ClientMessage::DesktopCaptureWorkload {
+                frames: clamped_u32(params, "frames", 30, 1, 600)?,
+                width: clamped_u32(params, "width", 1920, 16, 3840)?,
+                height: clamped_u32(params, "height", 1080, 16, 2160)?,
+                cursor: cursor_param(params)?,
+            },
             op::INFO => ClientMessage::Info,
             op::CAPABILITIES => ClientMessage::Capabilities,
             op::FS_LIST => ClientMessage::ListDirectory {
@@ -426,6 +472,22 @@ impl ClientMessage {
             ClientMessage::Heartbeat => (op::HEARTBEAT.to_string(), Value::Null),
             ClientMessage::AudioStart => (op::AUDIO_START.to_string(), Value::Null),
             ClientMessage::AudioStop => (op::AUDIO_STOP.to_string(), Value::Null),
+            ClientMessage::DesktopCaptureStart { cursor } => (
+                op::DESKTOP_START.to_string(),
+                Value::object(vec![("cursor", Value::string(cursor.as_str()))]),
+            ),
+            ClientMessage::DesktopCaptureFrame => (op::DESKTOP_FRAME.to_string(), Value::Null),
+            ClientMessage::DesktopCaptureStop => (op::DESKTOP_STOP.to_string(), Value::Null),
+            ClientMessage::DesktopCaptureMetrics => (op::DESKTOP_METRICS.to_string(), Value::Null),
+            ClientMessage::DesktopCaptureWorkload { frames, width, height, cursor } => (
+                op::DESKTOP_WORKLOAD.to_string(),
+                Value::object(vec![
+                    ("frames", Value::Number(*frames as f64)),
+                    ("width", Value::Number(*width as f64)),
+                    ("height", Value::Number(*height as f64)),
+                    ("cursor", Value::string(cursor.as_str())),
+                ]),
+            ),
             ClientMessage::Info => (op::INFO.to_string(), Value::Null),
             ClientMessage::Capabilities => (op::CAPABILITIES.to_string(), Value::Null),
             ClientMessage::ListDirectory { path, cursor, limit } => {
@@ -573,6 +635,16 @@ mod tests {
             ClientMessage::Shutdown,
             ClientMessage::ShutdownTemporary,
             ClientMessage::ReservedDesktop { op: "desktopOffer".into() },
+            ClientMessage::DesktopCaptureStart { cursor: crate::desktop::CursorMode::Omit },
+            ClientMessage::DesktopCaptureFrame,
+            ClientMessage::DesktopCaptureStop,
+            ClientMessage::DesktopCaptureMetrics,
+            ClientMessage::DesktopCaptureWorkload {
+                frames: 3,
+                width: 64,
+                height: 48,
+                cursor: crate::desktop::CursorMode::Include,
+            },
             ClientMessage::CancelRequest { request_id: "remotehub-123".into() },
         ];
         for message in messages {
@@ -594,6 +666,8 @@ mod tests {
         assert_eq!(parse("{\"op\":\"fs.list\",\"params\":{\"cursor\":5}}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"exec.cancel\",\"params\":{\"requestId\":\"remotehub-1\"}}").unwrap(), ClientMessage::CancelRequest { request_id: "remotehub-1".into() });
         assert_eq!(parse("{\"op\":\"exec.cancel\",\"params\":{\"requestId\":\"\"}}").unwrap_err().code(), code::INVALID_PARAMS);
+        assert_eq!(parse("{\"op\":\"desktop.capture.start\",\"params\":{\"cursor\":\"sideways\"}}").unwrap_err().code(), code::INVALID_PARAMS);
+        assert_eq!(parse("{\"op\":\"desktop.capture.workload\",\"params\":{\"frames\":0}}").unwrap_err().code(), code::INVALID_PARAMS);
     }
 
     #[test]
@@ -659,6 +733,15 @@ mod tests {
         assert_eq!(hello.get("capabilities").and_then(|value| value.get("agent")).and_then(|value| value.get("available")).and_then(Value::as_bool), Some(true));
         assert_eq!(hello.get("hostId"), None);
         assert_eq!(hello.get("token"), None);
+        let operations = hello.get("operations").and_then(Value::as_array).expect("operations list");
+        assert!(
+            !operations.iter().any(|operation| operation.as_str().is_some_and(|name| name.starts_with("desktop.capture."))),
+            "capture prototype ops stay off hello.operations"
+        );
+        assert_eq!(
+            hello.get("capabilities").and_then(|value| value.get("desktop")).and_then(|value| value.get("nativeStream")).and_then(Value::as_bool),
+            Some(false)
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //! Persistent mode blocks in `accept()` between connections, so an idle agent
 //! consumes effectively no CPU.
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener;
 use std::process::ExitCode;
@@ -23,6 +24,7 @@ use crate::audio;
 use crate::capabilities::Capabilities;
 use crate::config::{self, Config, Mode};
 use crate::commands;
+use crate::desktop::{self, CaptureBackend, CaptureConfig, CursorMode};
 use crate::files;
 use crate::helper;
 use crate::json::Value;
@@ -388,13 +390,24 @@ struct Session<'a> {
     authenticated: Option<Arc<AtomicBool>>,
     /// Starts sound capture for `audio.start` (tests substitute a fake recorder).
     start_audio: fn() -> io::Result<audio::Capture>,
+    /// Prototype capture session (SAA-307). Independent of `nativeStream`, which stays off.
+    capture: RefCell<Option<Box<dyn CaptureBackend>>>,
 }
 
 impl<'a> Session<'a> {
     fn new(config: &'a Config, capabilities: Capabilities) -> Session<'a> {
         let hello = Hello::current(config.mode, capabilities.clone());
         let system = SystemInfo::collect(config.mode);
-        Session { config, capabilities, hello, system, required_token: None, authenticated: None, start_audio: audio::Capture::start }
+        Session {
+            config,
+            capabilities,
+            hello,
+            system,
+            required_token: None,
+            authenticated: None,
+            start_audio: audio::Capture::start,
+            capture: RefCell::new(None),
+        }
     }
 
     fn requiring_token(mut self, token: &str) -> Session<'a> {
@@ -845,7 +858,80 @@ impl<'a> Session<'a> {
             ClientMessage::AudioStart | ClientMessage::AudioStop => {
                 Response::failure(id, code::UNSUPPORTED, "sound streams only over the outbound connection to RemoteHub")
             }
+            ClientMessage::DesktopCaptureStart { cursor } => self.handle_desktop_start(id, *cursor),
+            ClientMessage::DesktopCaptureFrame => self.handle_desktop_frame(id),
+            ClientMessage::DesktopCaptureStop => self.handle_desktop_stop(id),
+            ClientMessage::DesktopCaptureMetrics => self.handle_desktop_metrics(id),
+            ClientMessage::DesktopCaptureWorkload { frames, width, height, cursor } => {
+                self.handle_desktop_workload(id, *frames, *width, *height, *cursor)
+            }
             ClientMessage::Shutdown => unreachable!("handled by serve"),
+        }
+    }
+
+    fn handle_desktop_start(&self, id: Value, cursor: CursorMode) -> Response {
+        let mut slot = self.capture.borrow_mut();
+        let backend = slot.get_or_insert_with(desktop::create_backend);
+        match backend.start(CaptureConfig { cursor }) {
+            Ok(()) => Response::success(
+                id,
+                Value::object(vec![
+                    ("started", Value::Bool(true)),
+                    ("backend", Value::string(backend.backend_name())),
+                    ("cursor", Value::string(cursor.as_str())),
+                ]),
+            ),
+            Err(error) => Response::failure(id, error.code, error.message),
+        }
+    }
+
+    fn handle_desktop_frame(&self, id: Value) -> Response {
+        let mut slot = self.capture.borrow_mut();
+        let Some(backend) = slot.as_mut() else {
+            return Response::failure(id, "not_started", "call desktop.capture.start first");
+        };
+        match backend.grab() {
+            Ok(frame) => Response::success(
+                id,
+                Value::object(vec![
+                    ("width", Value::Number(frame.width as f64)),
+                    ("height", Value::Number(frame.height as f64)),
+                    ("stride", Value::Number(frame.stride as f64)),
+                    ("bytes", Value::Number(frame.pixels.len() as f64)),
+                    ("cursorVisible", Value::Bool(frame.cursor_visible)),
+                    ("captureMs", Value::Number(frame.captured_at.as_secs_f64() * 1000.0)),
+                ]),
+            ),
+            Err(error) => Response::failure(id, error.code, error.message),
+        }
+    }
+
+    fn handle_desktop_stop(&self, id: Value) -> Response {
+        let mut slot = self.capture.borrow_mut();
+        if let Some(backend) = slot.as_mut() {
+            let _ = backend.stop();
+        }
+        *slot = None;
+        Response::success(id, Value::object(vec![("stopped", Value::Bool(true))]))
+    }
+
+    fn handle_desktop_metrics(&self, id: Value) -> Response {
+        let slot = self.capture.borrow();
+        match slot.as_ref() {
+            Some(backend) => Response::success(id, backend.metrics().to_value()),
+            None => Response::success(
+                id,
+                desktop::CaptureMetrics { backend: "none", cursor_mode: "include", ..desktop::CaptureMetrics::default() }.to_value(),
+            ),
+        }
+    }
+
+    fn handle_desktop_workload(&self, id: Value, frames: u32, width: u32, height: u32, cursor: CursorMode) -> Response {
+        // Workload harness uses FakeCapture so metrics are reproducible on every OS.
+        let mut backend = desktop::FakeCapture::new(width, height);
+        match desktop::run_workload(&mut backend, CaptureConfig { cursor }, frames) {
+            Ok(metrics) => Response::success(id, metrics.to_value()),
+            Err(error) => Response::failure(id, error.code, error.message),
         }
     }
 
@@ -1797,6 +1883,65 @@ mod tests {
         let capabilities = json::decode(lines[2]).unwrap();
         assert_eq!(capabilities.get("id"), Some(&Value::Null));
         assert_eq!(capabilities.get("result").and_then(|result| result.get("agent")).and_then(|agent| agent.get("mode")).and_then(Value::as_str), Some("temporary"));
+        assert_eq!(
+            capabilities.get("result").and_then(|result| result.get("desktop")).and_then(|desktop| desktop.get("nativeStream")).and_then(Value::as_bool),
+            Some(false),
+            "nativeStream stays off on the product path"
+        );
+    }
+
+    #[test]
+    fn desktop_workload_records_metrics_without_windows() {
+        let output = transcript(
+            Mode::Temporary,
+            concat!(
+                r#"{"id":1,"op":"desktop.capture.workload","params":{"frames":3,"width":64,"height":48,"cursor":"include"}}"#,
+                "\n",
+            ),
+        );
+        let lines: Vec<&str> = output.lines().collect();
+        let response = json::decode(lines[1]).unwrap();
+        assert_eq!(response.get("ok").and_then(Value::as_bool), Some(true));
+        let result = response.get("result").unwrap();
+        assert_eq!(result.get("framesCaptured").and_then(Value::as_i64), Some(3));
+        assert_eq!(result.get("lastWidth").and_then(Value::as_i64), Some(64));
+        assert_eq!(result.get("backend").and_then(Value::as_str), Some("fake"));
+        assert_eq!(result.get("cursorMode").and_then(Value::as_str), Some("include"));
+    }
+
+    #[test]
+    fn desktop_capture_start_does_not_advertise_native_stream() {
+        let output = transcript(
+            Mode::Temporary,
+            concat!(
+                r#"{"id":1,"op":"desktop.capture.start","params":{"cursor":"include"}}"#,
+                "\n",
+                r#"{"id":2,"op":"capabilities"}"#,
+                "\n",
+            ),
+        );
+        let lines: Vec<&str> = output.lines().collect();
+        let hello = json::decode(lines[0]).unwrap();
+        assert_eq!(
+            hello.get("capabilities").and_then(|value| value.get("desktop")).and_then(|value| value.get("nativeStream")).and_then(Value::as_bool),
+            Some(false)
+        );
+        let start = json::decode(lines[1]).unwrap();
+        #[cfg(not(windows))]
+        {
+            assert_eq!(start.get("ok").and_then(Value::as_bool), Some(false));
+            assert_eq!(error_code(&start), Some("unsupported_platform"));
+        }
+        #[cfg(windows)]
+        {
+            // DXGI may or may not be usable on the CI session; the product flag stays off either way.
+            let _ = start.get("ok");
+        }
+        let capabilities = json::decode(lines[2]).unwrap();
+        assert_eq!(
+            capabilities.get("result").and_then(|value| value.get("desktop")).and_then(|value| value.get("nativeStream")).and_then(Value::as_bool),
+            Some(false)
+        );
     }
 
     #[test]
