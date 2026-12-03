@@ -1,15 +1,21 @@
 # Desktop: running guacd alongside RemoteHub (SAA-301)
 
-RemoteHub's Desktop sessions (RDP, VNC) use [Apache guacd](https://guacamole.apache.org/doc/gug/guacamole-architecture.html)
-as a separate protocol daemon. **It is optional.** Without it, RemoteHub's terminal and
-Files work exactly as before; Desktop just reports `disabled`.
+**Supported install:** Docker Compose (`compose.yaml`) starts RemoteHub and the pinned
+guacd build together. Follow the [README](../README.md#run-it). This page is the
+**alternative:** `npm start` plus a guacd you install yourself. `npm start` does not
+start guacd.
 
-## 1. Start guacd
+RemoteHub's Desktop sessions (RDP, VNC) use [Apache guacd](https://guacamole.apache.org/doc/gug/guacamole-architecture.html)
+as a separate protocol daemon. **On the `npm start` path it is optional.** Without it,
+RemoteHub's terminal and Files work exactly as before; Desktop just reports `disabled`.
+
+## 1. Start guacd (`npm start` alternative)
 
 Pick one:
 
-- **Docker (recommended):** `docker compose -f deploy/docker-compose.guacd.yml up -d --build`
+- **Docker sidecar (for `npm start` only):** `docker compose -f deploy/docker-compose.guacd.yml up -d --build`
   builds guacd from the tested source (see [guacd version](#guacd-version-saa-304)) and starts it on `127.0.0.1:4822`.
+  This is not the supported Compose stack in `compose.yaml`.
 - **Debian/Ubuntu package** (where available, e.g. Debian 12): `sudo apt install guacd`, then
   `guacd -b 127.0.0.1 -l 4822`. Debian 13 has no package; use Docker or build from source.
 - **From source:** build `guacamole-server` at the tested commit below (FreeRDP 3 for RDP, libvncserver for VNC),

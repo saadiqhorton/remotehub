@@ -1,4 +1,6 @@
-# guacd sidecar for RemoteHub Desktop (SAA-301).
+# Alternative guacd sidecar for a direct `npm start` Desktop setup (SAA-301).
+# The supported Desktop install is compose.yaml, which starts RemoteHub and
+# this same pinned guacd together. `npm start` does not start guacd.
 #
 #   docker compose -f deploy/docker-compose.guacd.yml up -d
 #

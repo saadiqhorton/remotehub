@@ -23,7 +23,7 @@ mention, or any message that confuses you, is a FAIL for that line.
 
 | # | Item | Steps | Expected | Coverage |
 |---|---|---|---|---|
-| F1 | Get and start | In an empty folder: clone the repo, then run exactly what README "Run it" says (`npm install`, `npm start`). | One command starts it. The first page asks for the setup code and says where to find it. | manual only |
+| F1 | Get and start | In an empty folder: clone the repo, then run exactly what README "Run it" says (`docker compose up --build --detach --wait`). | One command starts it, including Desktop's guacd. The first page asks for the setup code and says where to find it. | CI: compose-clean-install; otherwise manual |
 | F2 | First login | Enter the setup code and an owner password. | The app opens with an empty host list and an "+ Add host" button. | manual only (A1 automates the same screens) |
 | F3 | Add a host | + Add host: name, address, port, user. Save. | It shows in the list with Terminal / Files / Desktop. | manual only (H1 is auto) |
 | F4 | SSH | Terminal on that host, enter the password, trust it. | A shell prompt; typing works. | manual only |
