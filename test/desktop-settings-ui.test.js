@@ -263,6 +263,99 @@ test('host dialog round trip: set, view and clear desktop settings without sendi
   assert.equal(host.desktop, null);
 });
 
+test('an empty desktop port is omitted, not sent as 0, and a type without a port uses the protocol default', async () => {
+  const { app, document, context } = await buildAppHarness();
+  const form = mountHostDialog(document);
+  const requests = [];
+  let host = {
+    id: 'lab',
+    name: 'Lab',
+    address: 'lab.lan',
+    username: 'sam',
+    port: 22,
+    desktop: null,
+    desktopPort: null,
+  };
+  context.api = async (path, options = {}) => {
+    requests.push({ path, options: { ...options, body: options.body ? { ...options.body } : undefined } });
+    if (path === '/api/hosts' && options.method === 'POST') {
+      host = { ...host, ...options.body, id: 'lab', desktop: null, desktopPort: options.body.desktopPort === '' || options.body.desktopPort == null ? null : options.body.desktopPort };
+      return { host };
+    }
+    if (path === '/api/hosts/lab' && options.method === 'PUT') {
+      host = { ...host, ...options.body };
+      return { host };
+    }
+    if (path === '/api/hosts/lab/desktop' && options.method === 'PUT') {
+      host = { ...host, desktop: { protocol: options.body.protocol, ...(options.body.port != null ? { port: options.body.port } : {}), username: options.body.username || null } };
+      return { host };
+    }
+    if (path === '/api/hosts') return { hosts: [host] };
+    throw new Error(`Unexpected request: ${path} ${options.method || 'GET'}`);
+  };
+
+  app.openHostDialog();
+  form.elements.name.value = 'Lab';
+  form.elements.address.value = 'lab.lan';
+  form.elements.port.value = '22';
+  form.elements.username.value = 'sam';
+  form.elements.desktopPort.value = '';
+  await app.saveHost({ preventDefault() {} });
+  assert.equal(requests[0].options.body.desktopPort, '');
+  assert.notEqual(requests[0].options.body.desktopPort, 0);
+
+  requests.length = 0;
+  app.openHostDialog(host);
+  form.elements.desktopProtocol.value = 'vnc';
+  form.elements.desktopPort.value = '';
+  await app.saveHost({ preventDefault() {} });
+  const desktopSave = requests.find((r) => r.path === '/api/hosts/lab/desktop');
+  assert.ok(desktopSave);
+  assert.equal(desktopSave.options.body.protocol, 'vnc');
+  assert.equal(desktopSave.options.body.port, undefined);
+});
+
+test('a failed desktop save after add keeps the computer so retry does not create a second one', async () => {
+  const { app, document, context } = await buildAppHarness();
+  const form = mountHostDialog(document);
+  const requests = [];
+  let host = null;
+  context.api = async (path, options = {}) => {
+    requests.push({ path, options: { ...options, body: options.body ? { ...options.body } : undefined } });
+    if (path === '/api/hosts' && options.method === 'POST') {
+      host = { id: 'lab', name: options.body.name, address: options.body.address, port: 22, username: options.body.username, desktop: null, desktopPort: options.body.desktopPort || null };
+      return { host };
+    }
+    if (path === '/api/hosts/lab' && options.method === 'PUT') {
+      host = { ...host, ...options.body };
+      return { host };
+    }
+    if (path === '/api/hosts/lab/desktop' && options.method === 'PUT') {
+      throw new Error('RemoteHub can’t open VNC desktops right now. Pick another desktop type.');
+    }
+    if (path === '/api/hosts') return { hosts: host ? [host] : [] };
+    throw new Error(`Unexpected request: ${path} ${options.method || 'GET'}`);
+  };
+
+  app.openHostDialog();
+  form.elements.name.value = 'Lab';
+  form.elements.address.value = 'lab.lan';
+  form.elements.port.value = '22';
+  form.elements.username.value = 'sam';
+  form.elements.desktopProtocol.value = 'vnc';
+  form.elements.desktopPort.value = '15901';
+  await app.saveHost({ preventDefault() {} });
+  assert.equal(requests.filter((r) => r.path === '/api/hosts' && r.options.method === 'POST').length, 1);
+  assert.equal(app.state.editingHost?.id, 'lab');
+  assert.equal(app.state.hosts.some((item) => item.id === 'lab'), true);
+  assert.equal(document.getElementById('host-dialog').open, true);
+  assert.match(document.getElementById('host-error').textContent, /can’t open VNC/i);
+
+  await app.saveHost({ preventDefault() {} });
+  assert.equal(requests.filter((r) => r.path === '/api/hosts' && r.options.method === 'POST').length, 1);
+  assert.ok(requests.some((r) => r.path === '/api/hosts/lab' && r.options.method === 'PUT'));
+});
+
 test('Desktop still opens from the host card after settings are saved', async () => {
   const { app, document, context } = await buildAppHarness();
   const host = {

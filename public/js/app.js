@@ -696,6 +696,13 @@ function desktopPortValue(host) {
   return '';
 }
 
+function optionalPortField(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const port = Number(raw);
+  return Number.isInteger(port) ? port : raw;
+}
+
 function syncDesktopFields() {
   const protocol = $('host-form')?.elements?.desktopProtocol?.value;
   const domainField = $('desktop-domain-field');
@@ -716,8 +723,8 @@ function desktopSettingsFromForm(form) {
   const protocol = form.elements.desktopProtocol?.value;
   if (!protocol) return null;
   const body = { protocol };
-  const port = Number(form.elements.desktopPort?.value);
-  if (Number.isInteger(port)) body.port = port;
+  const port = optionalPortField(form.elements.desktopPort?.value);
+  if (port !== '') body.port = port;
   const username = String(form.elements.desktopUsername?.value ?? '').trim();
   if (username) body.username = username;
   if (protocol === 'rdp') {
@@ -764,10 +771,7 @@ async function saveHost(event) {
     port: form.elements.port.value,
     username: form.elements.username.value,
   };
-  if (form.elements.desktopPort) {
-    const port = Number(form.elements.desktopPort.value);
-    body.desktopPort = Number.isInteger(port) ? port : '';
-  }
+  if (form.elements.desktopPort) body.desktopPort = optionalPortField(form.elements.desktopPort.value);
   const desktop = desktopSettingsFromForm(form);
   const editing = state.editingHost;
   $('host-save-btn').disabled = true;
@@ -775,15 +779,25 @@ async function saveHost(event) {
     let { host } = editing
       ? await api(`/api/hosts/${editing.id}`, { method: 'PUT', body })
       : await api('/api/hosts', { method: 'POST', body });
+    state.editingHost = host;
+    if (!editing) {
+      $('host-dialog-kicker').textContent = 'Edit computer';
+      $('host-dialog-title').textContent = host.name;
+      $('host-save-btn').textContent = 'Save changes';
+      $('delete-host-btn').hidden = false;
+    }
     if (desktop) {
       ({ host } = await api(`/api/hosts/${host.id}/desktop`, { method: 'PUT', body: desktop }));
+      state.editingHost = host;
     }
     await loadHosts();
     for (const session of state.sessions) if (session.host.id === host.id) session.updateHost(host);
     $('host-dialog').close();
     render();
   } catch (error) {
+    await loadHosts().catch(() => {});
     setHostError(error.message);
+    render();
   } finally {
     $('host-save-btn').disabled = false;
   }
