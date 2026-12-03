@@ -57,7 +57,9 @@ The check is a real Guacamole handshake: TCP connect, send `select <protocol>`, 
 
 ## Desktop bridge (SAA-302)
 
-The browser opens `/ws/desktop?hostId=<id>&width=<px>&height=<px>&dpi=<n>` on RemoteHub, using the normal session cookie and the same Origin check as `/ws/terminal`. guacd is never exposed to the browser. RemoteHub looks up the host's desktop settings (protocol, address, port, username) on the server, runs the Guacamole handshake itself, and then relays instructions in both directions. The browser can set only width, height and dpi, and those are clamped. The server drops any `select` or `connect` the browser sends.
+The browser opens `/ws/desktop?hostId=<id>&width=<px>&height=<px>&dpi=<n>` on RemoteHub, using the normal session cookie and the same Origin check as `/ws/terminal`. guacd is never exposed to the browser. RemoteHub looks up the host's desktop settings (protocol, address, port, username) on the server, runs the Guacamole handshake itself, and then relays instructions in both directions. The server drops any `select` or `connect` the browser sends.
+
+Of the query values, the browser can change the session only through `width`, `height`, `dpi` (clamped) and `fixed=1` (turn RDP resizing off for one connection). Four more — `pageTraceId`, `traceId` (both `^[a-z0-9-]{8,64}$`), `attempt` (a positive integer) and `attemptCause` (`user`, `auto-retry`, `resize-fallback`) — are validated and used **only** as log text: they reach no guacd instruction and no browser-visible output. They let an operator tell one page, one logical session, and its retries apart in the RemoteHub log. A value that fails its check is dropped and never logged; a cause the server does not know is dropped the same way.
 
 Desktop settings are saved with `PUT /api/hosts/:id/desktop` (`{ protocol: "vnc"|"rdp", port, username?, security?, ignoreCert? }`) and removed with `DELETE`.
 

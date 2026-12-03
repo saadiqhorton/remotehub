@@ -10,11 +10,11 @@ import { httpClient, startTestApp } from './helpers/app-harness.js';
 
 const SECRET = 'vnc-Secret-Pw-42';
 
-async function setup({ enabled = true, mode = 'ok', timeouts, extra = {}, argNames } = {}) {
+async function setup({ enabled = true, mode = 'ok', timeouts, extra = {}, argNames, protocol = 'vnc' } = {}) {
   const fake = await startFakeGuacdSession(argNames ? { mode, argNames } : { mode });
   const logs = [];
   const t = await startTestApp({
-    guacd: { enabled, host: '127.0.0.1', port: fake.port, protocol: 'vnc', timeoutMs: 500, cacheMs: 0 },
+    guacd: { enabled, host: '127.0.0.1', port: fake.port, protocol, timeoutMs: 500, cacheMs: 0 },
     ...(timeouts ? { desktopTimeouts: timeouts } : {}),
     ...extra,
   }, { log: (m) => logs.push(m) });
@@ -99,6 +99,40 @@ test('authenticated desktop: handshake uses server-held host params, relays fram
     await again.until(() => again.instructions.some((i) => i[0] === 'ready'));
     assert.deepEqual(s.fake.received[1][5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', '', '16', '3', 'false'], 'no remembered password');
     again.ws.close();
+  } finally { await s.stop(); }
+});
+
+test('desktop diagnostics correlate page/session attempts across handshake and browser close without secrets', async () => {
+  const s = await setup();
+  try {
+    await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { protocol: 'vnc' } });
+    const page = 'page-0123456789';
+    const trace = 'session-0123456789';
+    const query = `?hostId=${s.host.id}&pageTraceId=${page}&traceId=${trace}&attempt=2&attemptCause=auto-retry`;
+    const c = connectWs(s.t, query, s.client.cookie);
+    await c.until(() => c.instructions.some((i) => i[0] === 'ready'));
+    c.ws.close(1000, 'test close');
+    assert.equal((await c.closed).code, 1000);
+
+    const logs = s.logs.filter((line) => line.includes(`page=${page} trace=${trace} attempt=2 cause=auto-retry`));
+    for (const milestone of ['opened', 'select_sent', 'args_received', 'credentials_received', 'connect_sent', 'ready after', 'browser websocket close code=1000', 'closed code=1000']) {
+      assert.ok(logs.some((line) => line.includes(milestone)), `missing ${milestone}:\n${s.logs.join('\n')}`);
+    }
+    assert.ok(!s.logs.join('\n').includes(SECRET), 'diagnostic labels never include the desktop password');
+  } finally { await s.stop(); }
+});
+
+test('desktop diagnostic labels reject query values that could inject log text', async () => {
+  const s = await setup();
+  try {
+    await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { protocol: 'vnc' } });
+    const c = connectWs(s.t, `?hostId=${s.host.id}&pageTraceId=bad%0Aforged&traceId=bad%20trace&attempt=-1&attemptCause=untrusted`, s.client.cookie);
+    await c.until(() => c.instructions.some((i) => i[0] === 'ready'));
+    c.ws.close(1000, 'test close');
+    await c.closed;
+    assert.ok(!s.logs.join('\n').includes('forged'));
+    assert.ok(!s.logs.join('\n').includes('bad trace'));
+    assert.ok(!s.logs.join('\n').includes('cause=untrusted'));
   } finally { await s.stop(); }
 });
 
@@ -227,6 +261,30 @@ test('flag off: 4503 and zero guacd connections; unknown host / no desktop: 4404
   } finally { await on.stop(); }
 });
 
+test('rdp: a preflight that never resolves stalls the handshake and logs preflight=false', async () => {
+  const RDP_ARGS = ['VERSION_1_5_0', 'hostname', 'port', 'username', 'resize-method', 'ignore-cert', 'security'];
+  const s = await setup({
+    protocol: 'rdp',
+    argNames: RDP_ARGS,
+    timeouts: { connectMs: 500, handshakeMs: 400, idleMs: 60000 },
+    // Certificate pinning on (ignoreCert off), so the bridge waits for this probe.
+    extra: { rdpProbe: () => new Promise(() => {}) },
+  });
+  try {
+    const saved = await s.client.request(`/api/hosts/${s.host.id}/desktop`, {
+      method: 'PUT', body: { protocol: 'rdp', port: 3389, username: 'alice', security: 'tls' },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((await connectWs(s.t, `?hostId=${s.host.id}`, s.client.cookie).closed).code, 4503);
+    // args and credentials arrived but `connect` never did: the line must name preflight as
+    // the blocker, not blame guacd.
+    assert.match(s.logs.join('\n'),
+      /handshake timeout after \d+ms phase=await-credentials args=true credentials=true preflight=false connect=false/,
+      `timeout line:\n${s.logs.join('\n')}`);
+    assert.ok(!s.logs.join('\n').includes(SECRET));
+  } finally { await s.stop(); }
+});
+
 test('failures: guacd down, hung, rejected credentials, killed mid-session, server shutdown', async () => {
   const s = await setup({ timeouts: { connectMs: 500, handshakeMs: 400, idleMs: 60000 } });
   try {
@@ -236,6 +294,10 @@ test('failures: guacd down, hung, rejected credentials, killed mid-session, serv
     let t0 = performance.now();
     assert.equal((await connectWs(s.t, q, s.client.cookie).closed).code, 4503);
     assert.ok(performance.now() - t0 < 2000, 'handshake timeout applies');
+    // The only signal when a handshake stalls: it must name the phase and each prerequisite.
+    assert.match(s.logs.join('\n'),
+      /handshake timeout after \d+ms phase=select args=false credentials=true preflight=true connect=false/,
+      `timeout line:\n${s.logs.join('\n')}`);
     s.fake.mode = 'reject';
     const bad = connectWs(s.t, q, s.client.cookie);
     assert.equal((await bad.closed).code, 1011);
