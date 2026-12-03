@@ -703,6 +703,13 @@ function optionalPortField(value) {
   return Number.isInteger(port) ? port : raw;
 }
 
+let desktopPortLoaded = '';
+
+function desktopPortDirty(form) {
+  if (!form.elements.desktopPort) return false;
+  return String(optionalPortField(form.elements.desktopPort.value)) !== String(optionalPortField(desktopPortLoaded));
+}
+
 function syncDesktopFields() {
   const protocol = $('host-form')?.elements?.desktopProtocol?.value;
   const domainField = $('desktop-domain-field');
@@ -710,7 +717,8 @@ function syncDesktopFields() {
 }
 
 function fillDesktopFields(form, host) {
-  if (form.elements.desktopPort) form.elements.desktopPort.value = desktopPortValue(host) === '' ? '' : String(desktopPortValue(host));
+  desktopPortLoaded = desktopPortValue(host) === '' ? '' : String(desktopPortValue(host));
+  if (form.elements.desktopPort) form.elements.desktopPort.value = desktopPortLoaded;
   if (form.elements.desktopProtocol) form.elements.desktopProtocol.value = host?.desktop?.protocol || '';
   if (form.elements.desktopUsername) form.elements.desktopUsername.value = host?.desktop?.username || '';
   if (form.elements.desktopDomain) form.elements.desktopDomain.value = host?.desktop?.domain || '';
@@ -771,7 +779,7 @@ async function saveHost(event) {
     port: form.elements.port.value,
     username: form.elements.username.value,
   };
-  if (form.elements.desktopPort) body.desktopPort = optionalPortField(form.elements.desktopPort.value);
+  if (desktopPortDirty(form)) body.desktopPort = optionalPortField(form.elements.desktopPort.value);
   const desktop = desktopSettingsFromForm(form);
   const editing = state.editingHost;
   $('host-save-btn').disabled = true;
@@ -788,6 +796,9 @@ async function saveHost(event) {
     }
     if (desktop) {
       ({ host } = await api(`/api/hosts/${host.id}/desktop`, { method: 'PUT', body: desktop }));
+      state.editingHost = host;
+    } else if (editing?.desktop) {
+      ({ host } = await api(`/api/hosts/${host.id}/desktop`, { method: 'DELETE' }));
       state.editingHost = host;
     }
     await loadHosts();
