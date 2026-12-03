@@ -57,6 +57,9 @@ test('compose-clean-install workflow proves a real VNC session on Ubuntu and nev
   assert.match(yml, /VNC_ADDR=host\.docker\.internal/);
   assert.match(yml, /clean-install-browser\.mjs/);
   assert.match(yml, /Refusing docker compose down -v/);
+  const upload = yml.match(/name: compose-clean-install\n\s+path: \|([\s\S]*?)if-no-files-found/)?.[1] ?? '';
+  assert.match(upload, /compose-clean-install-diagnostics/);
+  assert.doesNotMatch(upload, /ssh-server\.log/, 'upload only the sanitized diagnostics copy of ssh-server.log');
 });
 
 test('production.sh deploys the pinned project and does not load the CI overlay', async () => {

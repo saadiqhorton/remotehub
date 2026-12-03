@@ -133,17 +133,26 @@ jobs:
           cp -f ssh-server.log "$HOME/xvfb.log" "$HOME/xterm.log" "$HOME/x11vnc.log" "$diagnostics/" 2>/dev/null || true
           python3 - <<'PY'
           import os
+          import re
           from pathlib import Path
 
-          passwords = [os.environ.get(key, '') for key in ('SSH_PASSWORD', 'OWNER_PASSWORD', 'VNC_PASSWORD')]
-          for folder in ('compose-clean-install-diagnostics',):
-            for path in Path(folder).glob('*'):
-              if path.is_file() and not path.is_symlink():
-                text = path.read_text(errors='replace')
-                for password in passwords:
-                  if password:
-                    text = text.replace(password, '(password removed)')
-                path.write_text(text)
+          secrets = [os.environ.get(key, '') for key in ('SSH_PASSWORD', 'OWNER_PASSWORD', 'VNC_PASSWORD')]
+          setup_file = Path('data/SETUP-CODE.txt')
+          if setup_file.is_file():
+            secrets.append(setup_file.read_text(errors='replace').strip())
+          folder = Path('compose-clean-install-diagnostics')
+          compose_log = folder / 'compose.log'
+          if compose_log.is_file():
+            match = re.search(r'First-run setup code:\s+(\S+)', compose_log.read_text(errors='replace'))
+            if match:
+              secrets.append(match.group(1))
+          for path in folder.glob('*'):
+            if path.is_file() and not path.is_symlink():
+              text = path.read_text(errors='replace')
+              for secret in secrets:
+                if secret:
+                  text = text.replace(secret, '(secret removed)')
+              path.write_text(text)
           PY
 
       - name: Upload screenshots and sanitized logs
@@ -154,7 +163,6 @@ jobs:
           path: |
             compose-clean-install-shots
             compose-clean-install-diagnostics
-            ssh-server.log
           if-no-files-found: warn
 
       - name: Stop the CI Compose stack
