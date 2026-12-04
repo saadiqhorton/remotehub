@@ -125,7 +125,28 @@ export class Store {
     const host = this.getHost(id);
     if (!host) return null;
     if (settings) host.desktop = settings;
-    else delete host.desktop;
+    else {
+      delete host.desktop;
+      delete host.rdpResizeRefused; // SAA-360: no desktop, nothing to remember
+    }
+    host.updatedAt = new Date().toISOString();
+    await this.save();
+    return host;
+  }
+
+  // SAA-360: this RDP computer refused a resize. Learned when the tab fallback fires;
+  // later tabs start with resizing off. Not a setting the owner edits.
+  async setRdpResizeRefused(id, refused) {
+    const host = this.getHost(id);
+    if (!host) return null;
+    if (refused) {
+      if (host.desktop?.protocol !== 'rdp') return host;
+      if (host.rdpResizeRefused === true) return host;
+      host.rdpResizeRefused = true;
+    } else {
+      if (host.rdpResizeRefused !== true) return host;
+      delete host.rdpResizeRefused;
+    }
     host.updatedAt = new Date().toISOString();
     await this.save();
     return host;
@@ -166,9 +187,10 @@ export class Store {
     const next = { desktop, capabilities: normalizeCapabilities(capabilities) };
     if (preference !== undefined) next.desktopPreference = preference;
     if (desktop && Number.isInteger(desktop.port) && Number.isInteger(host.desktopPort)) next.desktopPort = desktop.port;
-    const before = { desktop: host.desktop, capabilities: host.capabilities, desktopPreference: host.desktopPreference, desktopDiscovery: host.desktopDiscovery, desktopPort: host.desktopPort, updatedAt: host.updatedAt };
+    const before = { desktop: host.desktop, capabilities: host.capabilities, desktopPreference: host.desktopPreference, desktopDiscovery: host.desktopDiscovery, desktopPort: host.desktopPort, rdpResizeRefused: host.rdpResizeRefused, updatedAt: host.updatedAt };
     Object.assign(host, next, { updatedAt: new Date().toISOString() });
     if (clearDiscovery) delete host.desktopDiscovery;
+    delete host.rdpResizeRefused; // SAA-360: saving desktop settings retries resize
     try {
       await this.save();
     } catch (err) {
@@ -176,6 +198,7 @@ export class Store {
       if (before.desktopPreference === undefined) delete host.desktopPreference;
       if (before.desktopDiscovery === undefined) delete host.desktopDiscovery;
       if (before.desktopPort === undefined) delete host.desktopPort;
+      if (before.rdpResizeRefused === undefined) delete host.rdpResizeRefused;
       throw err;
     }
     return host;

@@ -117,6 +117,8 @@ export class DesktopSession {
     // SAA-306: Desktop connection choice and discovery (owner-only API routes).
     setPreference = (hostId, preference) => api(`/api/hosts/${encodeURIComponent(hostId)}/desktop`, { method: 'PUT', body: { preference } }),
     discover = (hostId) => api(`/api/hosts/${encodeURIComponent(hostId)}/desktop/discover`, { method: 'POST' }),
+    // SAA-360: persist the fallback on the host so later tabs skip the 5 s wait.
+    rememberResizeRefused = (hostId) => api(`/api/hosts/${encodeURIComponent(hostId)}/desktop/resize-refused`, { method: 'PUT' }),
     onSetUpAgent = null,
     // The computer's own sound via its RemoteHub agent (server/desktop-sound.js).
     createSoundChannel = (options) => new AgentSoundChannel(options),
@@ -160,7 +162,7 @@ export class DesktopSession {
     this.display = null;
     this.mouse = null;
     this.keyboard = null;
-    Object.assign(this, { onChange, onClose, onConnectionLost, createTunnel, clipboard, resetCertPin, setPreference, discover, onSetUpAgent, createSoundChannel });
+    Object.assign(this, { onChange, onClose, onConnectionLost, createTunnel, clipboard, resetCertPin, setPreference, discover, rememberResizeRefused, onSetUpAgent, createSoundChannel });
     this.backendArea = el('div', { class: 'desktop-backend-area' }); // SAA-306
     this.tunnel = null;
     this.disposed = false;
@@ -368,6 +370,7 @@ export class DesktopSession {
     this.painted = false;
     this.remoteError = null;
     this.remoteErrorStatus = undefined;
+    this.applyRememberedFixedSize();
     if (!this.autoReconnecting) this.setState('connecting', 'connecting', 'Connecting to the desktop…');
     else this.setState('connecting', 'reconnecting-now', 'Reconnecting to the desktop…');
     let tunnel;
@@ -1012,12 +1015,13 @@ export class DesktopSession {
     this.nativeKeyupKeys.clear();
   }
 
-  // ── RDP resize fallback (SAA-352) ─────────────────────────────
+  // ── RDP resize fallback (SAA-352 / SAA-360) ───────────────────
   // guacd's resize-method=display-update: some RDP targets refuse a size change and guacd
   // keeps retrying, then aborts (deploy/guacd.md). Watch each request: a different size after
   // a request (a bounce), or no answer within RESIZE_CONFIRM_MS, means this computer refused.
   // The only recovery that held on the real target is a new connection at its own size with
   // resizing off (fixed=1), so this tab reconnects once and never asks for another size.
+  // SAA-360 stores that on the host so later tabs start with resizing already off.
   endResizeWatch() { clearTimeout(this.resizeWatch?.timer); this.resizeWatch = null; }
 
   startResizeTimer(watch) {
@@ -1069,11 +1073,31 @@ export class DesktopSession {
     if (!watch.requested.some((r) => nearSize(r, last.width, last.height))) this.fallBackToFixedSize(last.width, last.height);
   }
 
+  // SAA-360: a host that already refused resize starts this tab with resizing off.
+  applyRememberedFixedSize() {
+    if (this.fixedSize || !this.isRdp || this.host?.rdpResizeRefused !== true) return;
+    this.fixedSize = this.viewportSize();
+    this.pane.setAttribute?.('data-resize', 'fixed');
+  }
+
+  rememberHostResizeRefused() {
+    if (!this.isRdp || this.host?.rdpResizeRefused === true) return;
+    const hostId = this.host.id;
+    this.host = { ...this.host, rdpResizeRefused: true };
+    try {
+      Promise.resolve(this.rememberResizeRefused(hostId)).then((result) => {
+        if (this.disposed || !result?.host) return;
+        this.host = { ...this.host, ...result.host };
+      }).catch(() => {});
+    } catch { /* persistence must never block the reconnect */ }
+  }
+
   fallBackToFixedSize(width, height) {
     this.endResizeWatch();
     if (!this.isRdp || this.fixedSize || this.disposed || !(width > 0 && height > 0)) return;
     this.fixedSize = { width, height };
     this.pane.setAttribute('data-resize', 'fixed');
+    this.rememberHostResizeRefused();
     const tunnel = this.tunnel;
     if (!tunnel) return;
     this.tunnel = null;

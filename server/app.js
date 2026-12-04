@@ -136,6 +136,8 @@ export async function createServer(config, { log = console.log } = {}) {
     const known = Object.fromEntries(['rdp', 'vnc'].map((p) => [p, protocolSupport.known(p)]));
     view.desktopDiscovery = host.desktopDiscovery ?? null;
     view.desktopPreference = host.desktopPreference ?? 'auto';
+    // SAA-360: learned when an RDP tab fell back; later tabs start with resizing off.
+    view.rdpResizeRefused = host.rdpResizeRefused === true;
     view.desktopBackends = hostDesktopBackends({ ...view, desktopDiscovery: host.desktopDiscovery }, known, { guacdEnabled: config.guacd?.enabled === true });
     // SAA-306: a backend the last discovery found feeds the negotiated capabilities
     // (desktop.rdp / desktop.vnc, provenance "discovery"), so the normal capability path
@@ -387,6 +389,11 @@ export async function createServer(config, { log = console.log } = {}) {
         log(`desktop discovery cleared host=${host.id} (desktop port changed)`);
       }
     }
+    // SAA-360: a new address or desktop port is a different endpoint; it may resize fine.
+    if ((before !== host.address || beforeDesktopPort !== nextDesktopPort) && host.rdpResizeRefused) {
+      await store.setRdpResizeRefused(host.id, false);
+      log(`desktop rdp resize fallback forgotten host=${host.id} (${before !== host.address ? 'address' : 'desktop port'} changed)`);
+    }
     res.json({ host: viewHost(store.getHost(host.id)) });
   });
 
@@ -551,6 +558,21 @@ export async function createServer(config, { log = console.log } = {}) {
     res.json({ host: viewHost(host) });
   });
 
+  // SAA-360: owner-only. The Desktop tab calls this when the resize fallback fires.
+  // There is no form field: the flag is learned, and saving desktop settings or changing
+  // the computer's address (above) clears it.
+  api.put('/hosts/:id/desktop/resize-refused', async (req, res) => {
+    if (req.body && typeof req.body === 'object' && 'password' in req.body) {
+      return res.status(400).json({ error: 'Desktop passwords are not stored. Enter the password when you connect.' });
+    }
+    const host = store.getHost(req.params.id);
+    if (!host) return res.status(404).json({ error: 'Computer not found.' });
+    if (host.desktop?.protocol !== 'rdp') return res.status(404).json({ error: 'No RDP desktop for this computer.' });
+    const updated = await store.setRdpResizeRefused(host.id, true);
+    log(`desktop rdp resize fallback remembered host=${host.id}`);
+    res.json({ host: viewHost(updated) });
+  });
+
   // SAA-304: owner-only (every API route is behind the owner session) reset of the RDP
   // certificate pin after a legitimate certificate change. The next connect pins again.
   api.delete('/hosts/:id/desktop/cert-pin', async (req, res) => {
@@ -682,7 +704,7 @@ export async function createServer(config, { log = console.log } = {}) {
             if (result === 'changed') throw { code: RDP_CLOSE.CERT_CHANGED, reason: 'This computer looks different from last time. If you expected that, click “Trust this computer again”.' };
           },
         }) : null;
-        ws.bridge = attachDesktop(ws, { host, settings: host.desktop, guacd: config.guacd, size, fixedSize: browserFixedSize(query), pageTraceId, traceId, attempt, attemptCause, log, timeouts: config.desktopTimeouts, preflight });
+        ws.bridge = attachDesktop(ws, { host, settings: host.desktop, guacd: config.guacd, size, fixedSize: browserFixedSize(query) || host.rdpResizeRefused === true, pageTraceId, traceId, attempt, attemptCause, log, timeouts: config.desktopTimeouts, preflight });
       });
       return;
     }

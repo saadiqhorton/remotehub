@@ -8,7 +8,7 @@ const ROUTES = [
   ['POST', '/api/auth/setup'], ['POST', '/api/auth/login'], ['POST', '/api/auth/logout'],
   ['POST', '/api/hosts/:id/desktop/discover'], ['POST', '/api/hosts'], ['PUT', '/api/hosts/:id'],
   ['DELETE', '/api/hosts/:id'], ['POST', '/api/hosts/:id/agent'], ['DELETE', '/api/hosts/:id/agent'], ['POST', '/api/hosts/:id/agent/install'],
-  ['PUT', '/api/hosts/:id/desktop'], ['DELETE', '/api/hosts/:id/desktop'], ['DELETE', '/api/hosts/:id/desktop/cert-pin'],
+  ['PUT', '/api/hosts/:id/desktop'], ['DELETE', '/api/hosts/:id/desktop'], ['PUT', '/api/hosts/:id/desktop/resize-refused'], ['DELETE', '/api/hosts/:id/desktop/cert-pin'],
   ['DELETE', '/api/hosts/:id/fingerprint'],
 ];
 
