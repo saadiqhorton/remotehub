@@ -154,7 +154,10 @@ Configure a host's RDP desktop with `PUT /api/hosts/:id/desktop`:
   at the computer's own size with `fixed=1`. For that connection only, the server then sends
   an empty `resize-method` (no resizing); `fixed=1` is the only resize input the browser has
   and it can only turn resizing off. Saved sign-in answers are reused, and xrdp reattaches the
-  same session. The view then scales locally. Targets that accept resizes (xorgxrdp,
+  same session. The view then scales locally. Once that fallback fires, RemoteHub stores
+  `rdpResizeRefused` on the host (`data/remotehub.json`) so later Desktop tabs start with
+  resizing off and skip the 5 s wait. Saving Desktop settings, changing the computer's
+  address, or removing Desktop clears it. Targets that accept resizes (xorgxrdp,
   Windows) are unaffected, and so is VNC.
 
 ### Certificate pinning (trust on first use)
