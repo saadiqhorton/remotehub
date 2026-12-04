@@ -25,7 +25,7 @@ mention, or any message that confuses you, is a FAIL for that line.
 |---|---|---|---|---|
 | F1 | Get and start | In an empty folder: clone the repo, then run exactly what README "Run it" says (`docker compose up --build --detach --wait`). | One command starts it, including Desktop's guacd. The first page asks for the setup code and says where to find it. | CI: compose-clean-install; otherwise manual |
 | F2 | First login | Enter the setup code and an owner password. | The app opens with an empty host list and an "+ Add host" button. | manual only (A1 automates the same screens) |
-| F3 | Add a host | + Add host: name, address, port, user. Save. | It shows in the list with Terminal / Files / Desktop. | manual only (H1 is auto) |
+| F3 | Add a host | + Add host: name, address, SSH port, user, and optional desktop port. Save. | It shows in the list with Terminal / Files / Desktop. | manual only (H1 is auto) |
 | F4 | SSH | Terminal on that host, enter the password, trust it. | A shell prompt; typing works. | manual only |
 | F5 | VNC desktop | Desktop on a host with a VNC server, enter its password, Connect. | The remote desktop shows; typing works. If a step outside the README was needed (for example installing or starting guacd), FAIL and name the step. | manual only |
 | F6 | RDP desktop | Desktop on a host with an RDP server, answer the sign-in prompt. | The remote desktop shows; typing works. Same rule about extra steps. | manual only |
@@ -42,9 +42,10 @@ mention, or any message that confuses you, is a FAIL for that line.
 
 | # | Item | Steps | Expected | Coverage |
 |---|---|---|---|---|
-| H1 | Add host | + Add host, then enter name, address, port and user. Save. | The host shows in the list with Terminal / Files / Desktop buttons. Bad input shows a field error. | auto: test/e2e.test.js › host CRUD validates input |
+| H1 | Add host | + Add host, then enter name, address, SSH port, user, and optional desktop port. Save. | The host shows in the list with Terminal / Files / Desktop buttons. Bad input shows a field error. | auto: test/e2e.test.js › host CRUD validates input; test/desktop-settings-ui.test.js › add-host form has an optional desktop port |
 | H2 | Edit host | Edit the host, change its name, save. | The list shows the new name. Capabilities are kept. | auto: test/capabilities.test.js › host edits never wipe capabilities and the API strips client-supplied capability blobs |
 | H3 | Delete host | Delete the host. | It's gone from the list. A connect to it fails cleanly. | auto: test/api-regression.test.js › host delete removes the host and unknown ids 404 |
+| H4 | Desktop settings | Edit a host. Set desktop type, port and username. Save. Open the dialog again, then Clear desktop settings. | Settings show on reopen. Clearing removes them. There is no desktop password field; the password is asked when you connect. | auto: test/desktop-settings.test.js › owner can set, view and clear; test/desktop-settings-ui.test.js › host dialog round trip |
 
 ## SSH terminal
 
@@ -131,6 +132,7 @@ mention, or any message that confuses you, is a FAIL for that line.
 | D4 | vnc-check foreign Origin | Call it with `Origin: http://evil.example`. | 403. The VNC server is not dialed. | auto: test/vnc.test.js › vnc-check refuses a foreign Origin with 403 and never dials (SAA-346) |
 | D5 | vnc-check rate limit | Two calls for the same host within 5 s. | The second returns 429 with `Retry-After`. | auto: same as D3 |
 | D6 | vnc-check saved target only | Add `?address=&port=` to the URL. | Ignored. Only the saved host/port is dialed. | auto: same as D3 |
+| D7 | Discovery uses the desktop port | Add a host with a non-default desktop port. Click Check desktop options. | RemoteHub looks on that port. It does not also dial 5900. | auto: test/desktop-settings.test.js › discovery uses the entered desktop port and never dials 127.0.0.1:5900 |
 
 ## Error screens
 

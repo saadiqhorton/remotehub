@@ -108,6 +108,34 @@
           <span class="label">Username</span>
           <input name="username" required maxlength="64" placeholder="admin" spellcheck="false" autocomplete="off">
         </label>
+        <div class="desktop-box" id="host-desktop">
+          <span class="label">Remote desktop</span>
+          <p class="hint">Optional. RemoteHub uses this for Check desktop options and Desktop. You'll type the desktop password each time you connect; it is never stored.</p>
+          <div class="field-row">
+            <label class="field field-grow">
+              <span class="label">Desktop type</span>
+              <select name="desktopProtocol" id="desktop-protocol">
+                <option value="">Not set</option>
+                <option value="vnc">VNC</option>
+                <option value="rdp">RDP</option>
+              </select>
+            </label>
+            <label class="field field-port">
+              <span class="label">Desktop port</span>
+              <input name="desktopPort" type="number" min="1" max="65535" placeholder="5900" inputmode="numeric" aria-describedby="desktop-port-hint">
+            </label>
+          </div>
+          <p class="hint" id="desktop-port-hint">Leave empty to use the usual ports (5900 for VNC, 3389 for Windows). Set a port if the desktop listens somewhere else.</p>
+          <label class="field">
+            <span class="label">Desktop username</span>
+            <input name="desktopUsername" maxlength="128" placeholder="Optional" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field" id="desktop-domain-field" hidden>
+            <span class="label">Windows domain</span>
+            <input name="desktopDomain" maxlength="128" placeholder="Optional" spellcheck="false" autocomplete="off">
+          </label>
+          <button type="button" class="btn btn-ghost btn-small" id="clear-desktop-btn" hidden>Clear desktop settings</button>
+        </div>
         <div class="fingerprint-box" id="host-fingerprint" hidden>
           <span class="label">Computer ID</span>
           <p class="hint">RemoteHub saved this the first time you connected, so it can tell if a different computer answers.</p>
