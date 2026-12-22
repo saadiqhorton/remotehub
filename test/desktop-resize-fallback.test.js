@@ -22,6 +22,7 @@ function make(extra = {}) {
   const s = new DesktopSession({
     host: RDP_HOST, createTunnel: factory, clipboard: null,
     onConnectionLost: () => lost.push(1),
+    rememberResizeRefused: async () => ({}),
     ...extra,
   });
   s.mount(document.createElement('div'));
@@ -364,6 +365,43 @@ test('a changed computer address clears the fixed size', async (t) => {
   s.updateHost({ ...RDP_HOST, address: '10.0.0.99' });
   assert.equal(s.fixedSize, null);
   assert.equal(s.pane.getAttribute('data-resize'), null);
+  s.disconnect();
+});
+
+test('SAA-360: fallback remembers the host so a later tab can start fixed-size', async (t) => {
+  t.mock.timers.enable(FAKE);
+  const remembered = [];
+  const { s, factory } = make({
+    rememberResizeRefused: (id) => {
+      remembered.push(id);
+      return { host: { ...RDP_HOST, rdpResizeRefused: true } };
+    },
+  });
+  refusedAtConnect(s, factory);
+  assert.deepEqual(remembered, ['r1']);
+  assert.equal(s.host.rdpResizeRefused, true);
+  s.disconnect();
+});
+
+test('SAA-360: a new tab on a remembered host starts fixed-size with no 5 s wait', async (t) => {
+  t.mock.timers.enable(FAKE);
+  const { s, factory } = make({ host: { ...RDP_HOST, rdpResizeRefused: true } });
+  s.viewport.clientWidth = 1600;
+  s.viewport.clientHeight = 1000;
+  s.connect();
+  const t1 = factory.last();
+  assert.equal(t1.options.fixed, true);
+  assert.equal(t1.options.width, 1600);
+  assert.equal(t1.options.height, 1000);
+  assert.equal(s.pane.getAttribute('data-resize'), 'fixed');
+  await live(t1, 1024, 768);
+  t.mock.timers.tick(RESIZE_CONFIRM_MS + 1000);
+  assert.equal(factory.made.length, 1, 'no fallback reconnect');
+  assert.equal(s.state, 'ready');
+  s.viewport.clientWidth = 800;
+  s.viewport.clientHeight = 600;
+  s.fit();
+  assert.deepEqual(t1.ops('size'), [], 'later resizes stay local');
   s.disconnect();
 });
 

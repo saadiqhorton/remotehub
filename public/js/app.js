@@ -558,6 +558,12 @@ function newSession(host, surfaceType = 'terminal') {
       onChange: render,
       onClose: (id) => closeSession(id, { force: true }),
       onConnectionLost: checkAuth,
+      // SAA-360: keep the host list in this page in sync so the next Desktop tab starts fixed.
+      rememberResizeRefused: async (hostId) => {
+        const result = await api(`/api/hosts/${encodeURIComponent(hostId)}/desktop/resize-refused`, { method: 'PUT' });
+        if (result?.host) mergeHost(result.host);
+        return result;
+      },
       // SAA-306: "Set up agent" in the missing-service help opens the host dialog, which holds
       // the existing agent registration and temporary-helper controls.
       onSetUpAgent: (target) => openHostDialog(state.hosts.find((h) => h.id === target.id) || target),
