@@ -185,6 +185,7 @@ export function browserFixedSize(searchParams) { return searchParams.get('fixed'
 // guacd VNC tuning can be overridden server-side via env; never from the browser (SAA-352).
 export function vncEnvOverrides(env = process.env) {
   const allowed = {
+    REMOTEHUB_VNC_ENCODINGS: 'encodings',
     REMOTEHUB_VNC_COLOR_DEPTH: 'color-depth',
     REMOTEHUB_VNC_QUALITY: 'quality-level',
     REMOTEHUB_VNC_COMPRESSION: 'compress-level',

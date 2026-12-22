@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Desktop (VNC)**: typing lags less while video plays. VNC sessions now ask for the `tight`
+  encoding and 24-bit color (was 16-bit). The picture tradeoff: photos and video may be sent as
+  JPEG and are no longer pixel-exact. `REMOTEHUB_VNC_ENCODINGS` overrides the list. See
+  [deploy/guacd.md](deploy/guacd.md#vnc-saa-361).
 - **Desktop**: a refused Windows (RDP) sign-in now says so instead of "ran into a problem".
 
 ## 0.1.0 — first public release
