@@ -37,6 +37,15 @@ export function parseAgentToken(contents) {
   return TOKEN_PATTERN.test(token) ? token : null;
 }
 
+/** Turn one agent `filesystemEvent` for the watched `path` into the browser's `fs-event`, or null. */
+function browserEvent(frame, path) {
+  if (!['create', 'delete', 'modify', 'rename'].includes(frame.change)) return null;
+  const message = { t: 'fs-event', path, change: frame.change };
+  if (typeof frame.path === 'string') message.name = posix.basename(frame.path.replaceAll('\\', '/'));
+  if (typeof frame.from === 'string') message.from = posix.basename(frame.from.replaceAll('\\', '/'));
+  return message;
+}
+
 /**
  * Read the agent's loopback token over an open SFTP session. The token is
  * handed to `done` only; it is never logged or sent to the browser.
@@ -178,11 +187,8 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
         status('unavailable', { path });
         return;
       }
-      if (!['create', 'delete', 'modify', 'rename'].includes(frame.change)) return;
-      const message = { t: 'fs-event', path: current.path, change: frame.change };
-      if (typeof frame.path === 'string') message.name = posix.basename(frame.path.replaceAll('\\', '/'));
-      if (typeof frame.from === 'string') message.from = posix.basename(frame.from.replaceAll('\\', '/'));
-      send(message);
+      const message = browserEvent(frame, current.path);
+      if (message) send(message);
       return;
     }
     const pendingRequest = requests.get(frame.id);
@@ -307,6 +313,137 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
     },
     get watching() {
       return current ? { ...current } : null;
+    },
+  };
+}
+
+// SAA-333: live updates through an outbound-registered agent. The registered WebSocket is
+// already authenticated, so the watch rides on it: the watch request is an ordinary agent
+// request, and the agent's filesystemEvents come back on the same socket (agent-registry.js
+// `subscribe`). Agents that do not report files.watch never get a request.
+export const REGISTRY_WATCH_TIMEOUT_MS = 10_000;
+
+/**
+ * @param {object} options
+ * @param {object} options.registry the AgentRegistry (agent-registry.js)
+ * @param {string} options.hostId the host whose registered agent serves the watch
+ * @param {(message: object) => void} options.send sends a message to the browser
+ */
+export function createRegistryWatch({ registry, hostId, send, log = () => {}, source = 'agent', timeoutMs = REGISTRY_WATCH_TIMEOUT_MS }) {
+  let desired = null; // absolute path the browser wants watched
+  let current = null; // { record, watchId, path, unsubscribe } once the agent confirmed the watch
+  let generation = 0; // bumped on every change, so a late reply is never applied
+
+  const status = (s, extra = {}) => send({ t: 'watch-status', s, source, ...extra });
+  // An agent takes requests only after `authenticated`, so a connected but unauthenticated one is not usable yet.
+  const usable = (record) => Boolean(record && record.authenticated && registry.isConnected(hostId) && record.hello?.watch === true);
+
+  const forget = () => {
+    current?.unsubscribe();
+    current = null;
+  };
+
+  // Stop the agent's watch on the connection that holds it, if that connection is still up.
+  const releaseOn = (record, watchId) => {
+    if (registry.get(hostId) === record && registry.isConnected(hostId)) {
+      record.request('unwatchDirectory', { watchId }, timeoutMs).catch(() => {});
+    }
+  };
+
+  const releaseCurrent = () => {
+    if (!current) return;
+    const { record, watchId } = current;
+    forget();
+    releaseOn(record, watchId);
+  };
+
+  const onEvent = (frame) => {
+    if (!current || frame.watchId !== current.watchId) return; // stale or foreign watch
+    if (frame.change === 'unavailable') {
+      // The agent dropped the watch (the folder went away). The browser keeps polling until it navigates.
+      const path = current.path;
+      forget();
+      status('unavailable', { path });
+      return;
+    }
+    const message = browserEvent(frame, current.path);
+    if (message) send(message);
+  };
+
+  const attach = () => {
+    if (!desired) return;
+    const record = registry.get(hostId);
+    if (!usable(record)) return; // a connect re-attaches
+    if (current && current.record === record && current.path === desired) return;
+    releaseCurrent();
+    const path = desired;
+    const gen = ++generation;
+    record.request('watchDirectory', { path }, timeoutMs).then((reply) => {
+      const watchId = reply.ok === true ? reply.result?.watchId : undefined;
+      if (gen !== generation) {
+        // The browser moved on or the watch was dropped while this was in flight.
+        if (Number.isInteger(watchId)) releaseOn(record, watchId);
+        return;
+      }
+      if (Number.isInteger(watchId)) {
+        const unsubscribe = record.subscribe(onEvent);
+        current = { record, watchId, path, unsubscribe };
+        log('agent watch ready (registered agent)');
+        status('live', { path });
+      } else {
+        status('off', { path, reason: reply.error?.message || 'watch refused' });
+      }
+    }, (error) => {
+      if (gen === generation) status('off', { path, reason: error?.message || 'agent did not answer' });
+    });
+  };
+
+  const onRegistry = (id, connected) => {
+    if (id !== hostId || connected) return; // a connect is attached on `authenticated`, not here
+    // The agent dropped every watch with its connection; in-flight replies are now stale.
+    generation += 1;
+    forget();
+    if (desired) status('off', { path: desired, reason: 'agent disconnected' });
+  };
+  const unobserve = registry.observe(onRegistry);
+  // The agent is sent requests only once it has been sent `authenticated`.
+  const unobserveAuth = registry.onAuthenticated((id) => {
+    if (id === hostId) attach();
+  });
+
+  return {
+    /** True while the host's registered agent is connected and can watch. */
+    available() {
+      return usable(registry.get(hostId));
+    },
+    /** True while the registered agent confirmed the watch and has not stopped it. */
+    get live() {
+      return current !== null;
+    },
+    /**
+     * Watch `path` (absolute SFTP path) through the registered agent, replacing any previous
+     * watch. Returns false, and says nothing, when no capable agent is connected: the path is
+     * remembered and the watch starts as soon as one connects.
+     */
+    watch(path) {
+      desired = path;
+      if (!usable(registry.get(hostId))) return false;
+      attach();
+      return true;
+    },
+    /** Stop watching (navigation away, tab hidden). */
+    unwatch() {
+      desired = null;
+      generation += 1;
+      releaseCurrent();
+    },
+    /** Release the watch and stop listening for the agent (the Files session ended). */
+    close() {
+      unobserve();
+      unobserveAuth();
+      desired = null;
+      generation += 1;
+      releaseCurrent();
     },
   };
 }

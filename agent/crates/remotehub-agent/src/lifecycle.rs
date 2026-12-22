@@ -274,9 +274,6 @@ impl UntrustedCertificate {
 
 fn connect_outbound(config: &Config, server: &ServerUrl, capabilities: Capabilities) -> Result<Outcome, OutboundError> {
     let mut transport = websocket::connect(server, config.tls_ca.as_deref(), config.tls_insecure).map_err(OutboundError::Io)?;
-    // Live watching is not wired to the outbound transport yet; don't advertise it there.
-    let mut capabilities = capabilities;
-    capabilities.files.watch = false;
     let mut session = Session::new(config, capabilities);
     if let (Some(host_id), Some(token)) = (config.host_id.clone(), config.token.clone()) {
         session.hello = session.hello.clone().with_registration(host_id, token);
@@ -567,6 +564,25 @@ impl<'a> Session<'a> {
         command_handler: fn(&Path, bool, Value, ClientMessage, commands::Cancellation) -> Response,
         before_queued_dequeue: fn(),
     ) -> io::Result<Outcome> {
+        // The TLS stream has one owner: this thread. Watch threads never write to it. Their
+        // `filesystemEvent` frames queue here and the loop writes them between reads (SAA-333).
+        let (events_tx, events) = mpsc::sync_channel::<Value>(OUTBOUND_EVENT_QUEUE);
+        let mut watches = Watches::start_with(move |event: &Value| events_tx.send(event.clone()).is_ok());
+        let outcome = self.serve_outbound_loop(transport, command_handler, before_queued_dequeue, &mut watches, &events);
+        // The forwarder may be blocked on a full queue, so the queue must go before it is joined.
+        drop(events);
+        watches.close();
+        outcome
+    }
+
+    fn serve_outbound_loop<T: OutboundConnection>(
+        &self,
+        transport: &mut T,
+        command_handler: fn(&Path, bool, Value, ClientMessage, commands::Cancellation) -> Response,
+        before_queued_dequeue: fn(),
+        watches: &mut Watches,
+        events: &Receiver<Value>,
+    ) -> io::Result<Outcome> {
         let mut pending_command: Option<PendingOutboundCommand> = None;
         let mut queued: VecDeque<Value> = VecDeque::new();
         let mut queued_bytes = 0usize;
@@ -574,6 +590,10 @@ impl<'a> Session<'a> {
         // Sound capture for this connection (`audio.start`); dropped on stop or disconnect.
         let mut sound: Option<audio::Capture> = None;
         loop {
+            // Watch events go out between reads; a read wakes at most WATCH_POLL later.
+            while let Ok(event) = events.try_recv() {
+                transport.write_message(&event)?;
+            }
             // Send captured sound before anything else, so it never waits behind a slow read.
             if let Some(capture) = sound.as_ref() {
                 let mut ended = None;
@@ -679,6 +699,8 @@ impl<'a> Session<'a> {
                     transport.next_message_timeout(AUDIO_POLL)?
                 } else if pending_command.is_some() {
                     transport.next_message_timeout(Duration::from_millis(50))?
+                } else if watches.is_watching() {
+                    transport.next_message_timeout(WATCH_POLL)?
                 } else {
                     transport.next_message()?
                 };
@@ -814,6 +836,16 @@ impl<'a> Session<'a> {
                 continue;
             }
             match &message {
+                ClientMessage::WatchDirectory { path } => {
+                    let response = watches.watch(request.id.clone(), &self.config.root, path);
+                    transport.write_message(&response.to_value())?;
+                    continue;
+                }
+                ClientMessage::UnwatchDirectory { watch_id } => {
+                    let response = watches.unwatch(request.id.clone(), *watch_id);
+                    transport.write_message(&response.to_value())?;
+                    continue;
+                }
                 ClientMessage::AudioStart => {
                     sound = None; // a restart replaces any running recorder
                     let response = match (self.start_audio)() {
@@ -875,11 +907,9 @@ impl<'a> Session<'a> {
                 }
             },
             ClientMessage::CancelRequest { .. } => Response::success(id, Value::object(vec![("cancelled", Value::Bool(false))])),
-            // Watches need a writer shared with the event thread. The stdio and TCP
-            // transports provide one; the outbound WebSocket (SAA-296) does not yet,
-            // so on that path the agent advertises files.watch = false and refuses.
+            // Both request loops answer watches themselves, because they own the `Watches`.
             ClientMessage::WatchDirectory { .. } | ClientMessage::UnwatchDirectory { .. } => {
-                Response::failure(id, code::UNSUPPORTED, "directory watching is not available over the outbound connection yet")
+                Response::failure(id, code::UNSUPPORTED, "directory watching is handled by the connection's request loop")
             }
             ClientMessage::ShutdownTemporary => {
                 Response::failure(id, code::WRONG_MODE, "shutdownTemporary is only accepted by a temporary helper")
@@ -940,6 +970,12 @@ pub const MAX_WATCHES_PER_CONNECTION: usize = 32;
 /// Bound requests buffered while a Windows command is executing.
 /// How often the outbound loop wakes to forward captured sound while capturing.
 const AUDIO_POLL: Duration = Duration::from_millis(10);
+/// How long the outbound loop waits for the socket while a watch is live. Events from the
+/// watch threads reach the wire within this window, without any extra thread on the TLS stream.
+const WATCH_POLL: Duration = Duration::from_millis(50);
+/// Filesystem events queued for the outbound loop. A full queue back-pressures the watch
+/// forwarder, not the connection.
+const OUTBOUND_EVENT_QUEUE: usize = 256;
 const MAX_QUEUED_OUTBOUND_REQUESTS: usize = 64;
 const MAX_QUEUED_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 
@@ -960,12 +996,26 @@ struct Watches {
 }
 
 impl Watches {
-    fn start<W: Write + Send + 'static>(writer: SharedWriter<W>) -> Watches {
+    fn start<W: Write + Send + 'static>(mut writer: SharedWriter<W>) -> Watches {
+        Watches::start_with(move |event: &Value| writer.write_all(&transport::frame(event)).and_then(|_| writer.flush()).is_ok())
+    }
+
+    /// Forward events through `emit` on a worker thread. `emit` returns false once the
+    /// peer is gone, which ends the forwarder.
+    fn start_with<F>(emit: F) -> Watches
+    where
+        F: FnMut(&Value) -> bool + Send + 'static,
+    {
         let (sink, changes) = mpsc::channel::<Change>();
         let active = Arc::new(Mutex::new(HashSet::new()));
         let forwarder_active = Arc::clone(&active);
-        let forwarder = thread::spawn(move || forward(changes, writer, forwarder_active));
+        let forwarder = thread::spawn(move || forward(changes, emit, forwarder_active));
         Watches { next_id: 1, live: HashMap::new(), active, sink: Some(sink), forwarder: Some(forwarder) }
+    }
+
+    /// True while some watch can still deliver events. An unavailable watch leaves `active`.
+    fn is_watching(&self) -> bool {
+        !lock(&self.active).is_empty()
     }
 
     /// Drop watches that ended on their own (the directory was removed or moved
@@ -1064,8 +1114,9 @@ fn to_wire(change: &Change) -> FilesystemEvent {
     }
 }
 
-/// Forward changes as `filesystemEvent` frames until every sender is gone.
-fn forward<W: Write>(changes: Receiver<Change>, mut writer: SharedWriter<W>, active: Arc<Mutex<HashSet<u64>>>) {
+/// Forward changes as `filesystemEvent` values through `emit` until every sender is gone
+/// or `emit` reports that the peer is gone.
+fn forward<F: FnMut(&Value) -> bool>(changes: Receiver<Change>, mut emit: F, active: Arc<Mutex<HashSet<u64>>>) {
     let mut last_modify: Option<(u64, PathBuf, Instant)> = None;
     for change in changes {
         if !lock(&active).contains(&change.watch_id) {
@@ -1086,7 +1137,7 @@ fn forward<W: Write>(changes: Receiver<Change>, mut writer: SharedWriter<W>, act
             // The OS watch is gone; nothing more will come from this id.
             lock(&active).remove(&change.watch_id);
         }
-        if writer.write_all(&transport::frame(&to_wire(&change).to_value())).and_then(|_| writer.flush()).is_err() {
+        if !emit(&to_wire(&change).to_value()) {
             // The peer is gone; the request loop will see EOF and clean up.
             return;
         }
@@ -1425,6 +1476,195 @@ mod tests {
 
         send_test_ws_frame(&mut peer, 0x8, &[]);
         assert!(matches!(server.join().unwrap(), Outcome::Disconnected));
+    }
+
+    fn scratch_watch_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("remotehub-outbound-live-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Run the outbound request loop on a real socket with `root` as its file root.
+    fn serve_outbound_socket(root: PathBuf) -> (std::net::TcpStream, JoinHandle<Outcome>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut settings = config(Mode::Persistent);
+        settings.root = root;
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut transport = Outbound::Plain(websocket::WsJson::new(stream));
+            let session = Session::new(&settings, Capabilities::for_agent(Mode::Persistent, config::AGENT_VERSION));
+            session.serve_outbound(&mut transport).unwrap()
+        });
+        let peer = std::net::TcpStream::connect(address).unwrap();
+        // A read that waits longer than this fails the test instead of hanging it.
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (peer, server)
+    }
+
+    fn read_json_frame(peer: &mut std::net::TcpStream) -> Value {
+        let (opcode, payload) = read_test_ws_frame(peer);
+        assert_eq!(opcode, 0x1, "agent sends text frames");
+        json::decode(std::str::from_utf8(&payload).unwrap()).unwrap()
+    }
+
+    fn join_within<T>(handle: JoinHandle<T>, within: Duration) -> T {
+        let deadline = Instant::now() + within;
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "outbound request loop did not end within {within:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        handle.join().unwrap()
+    }
+
+    fn watch_root_dot(peer: &mut std::net::TcpStream) -> i64 {
+        send_test_ws_frame(peer, 0x1, br#"{"id":"watch-1","op":"watchDirectory","params":{"path":"."}}"#);
+        let reply = read_json_frame(peer);
+        assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true), "{reply:?}");
+        reply.get("result").and_then(|result| result.get("watchId")).and_then(Value::as_i64).expect("watch id")
+    }
+
+    fn event_name(event: &Value) -> Option<(String, String)> {
+        if event.get("event").and_then(Value::as_str) != Some("filesystemEvent") {
+            return None;
+        }
+        let change = event.get("change").and_then(Value::as_str)?.to_string();
+        let path = event.get("path").and_then(Value::as_str)?;
+        Some((change, path.rsplit(['/', '\\']).next().unwrap_or_default().to_string()))
+    }
+
+    #[test]
+    fn outbound_live_events_flow_while_the_request_loop_reads_and_answers() {
+        // SAA-333: the peer sends requests from one thread while another thread changes files,
+        // and the agent must deliver every create event and answer every request meanwhile.
+        const FILES: usize = 40;
+        const PINGS: usize = 40;
+        let root = scratch_watch_root("concurrent");
+        let (mut peer, server) = serve_outbound_socket(root.clone());
+        assert_eq!(watch_root_dot(&mut peer), 1);
+
+        let mut pinger_socket = peer.try_clone().unwrap();
+        let pinger = thread::spawn(move || {
+            for index in 0..PINGS {
+                send_test_ws_frame(&mut pinger_socket, 0x1, format!(r#"{{"id":"ping-{index}","op":"ping"}}"#).as_bytes());
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+        let creator_root = root.clone();
+        let creator = thread::spawn(move || {
+            for index in 0..FILES {
+                std::fs::write(creator_root.join(format!("live-{index}.txt")), b"x").unwrap();
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+
+        let mut created = HashSet::new();
+        let mut answered = HashSet::new();
+        while created.len() < FILES || answered.len() < PINGS {
+            let frame = read_json_frame(&mut peer);
+            if let Some((change, name)) = event_name(&frame) {
+                if change == "create" {
+                    created.insert(name);
+                }
+            } else {
+                let id = frame.get("id").and_then(Value::as_str).expect("reply id").to_string();
+                assert_eq!(frame.get("ok").and_then(Value::as_bool), Some(true), "{frame:?}");
+                assert!(answered.insert(id), "each request is answered once");
+            }
+        }
+        for index in 0..FILES {
+            assert!(created.contains(&format!("live-{index}.txt")), "create event for live-{index}.txt");
+        }
+        pinger.join().unwrap();
+        creator.join().unwrap();
+
+        // Unwatch stops events: a file created afterwards produces none before the next reply.
+        send_test_ws_frame(&mut peer, 0x1, br#"{"id":"unwatch-1","op":"unwatchDirectory","params":{"watchId":1}}"#);
+        // Late modify events for the files above may still arrive ahead of the reply.
+        let stopped = loop {
+            let frame = read_json_frame(&mut peer);
+            if frame.get("id").and_then(Value::as_str) == Some("unwatch-1") {
+                break frame;
+            }
+            assert!(event_name(&frame).is_some(), "only filesystem events before the unwatch reply: {frame:?}");
+        };
+        assert_eq!(stopped.get("result").and_then(|result| result.get("stopped")).and_then(Value::as_bool), Some(true));
+        std::fs::write(root.join("after-unwatch.txt"), b"x").unwrap();
+        send_test_ws_frame(&mut peer, 0x1, br#"{"id":"ping-last","op":"ping"}"#);
+        loop {
+            let frame = read_json_frame(&mut peer);
+            if frame.get("id").and_then(Value::as_str) == Some("ping-last") {
+                break;
+            }
+            assert!(!matches!(event_name(&frame), Some((_, name)) if name == "after-unwatch.txt"), "no event after unwatch: {frame:?}");
+        }
+
+        send_test_ws_frame(&mut peer, 0x8, &[]);
+        assert!(matches!(join_within(server, Duration::from_secs(10)), Outcome::Disconnected));
+    }
+
+    #[test]
+    fn outbound_split_request_is_reassembled_across_watch_poll_timeouts() {
+        let root = scratch_watch_root("split");
+        let (mut peer, server) = serve_outbound_socket(root);
+        assert_eq!(watch_root_dot(&mut peer), 1);
+        // The 120 ms gap is several WATCH_POLL read timeouts while the frame is half-read.
+        send_split_test_ws_frame(&mut peer, 0x1, br#"{"id":"split-1","op":"ping"}"#);
+        let reply = read_json_frame(&mut peer);
+        assert_eq!(reply.get("id").and_then(Value::as_str), Some("split-1"));
+        assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true));
+        send_test_ws_frame(&mut peer, 0x8, &[]);
+        assert!(matches!(join_within(server, Duration::from_secs(10)), Outcome::Disconnected));
+    }
+
+    #[test]
+    fn outbound_disconnect_with_a_live_watch_ends_the_loop_promptly() {
+        let root = scratch_watch_root("disconnect");
+        let (mut peer, server) = serve_outbound_socket(root.clone());
+        assert_eq!(watch_root_dot(&mut peer), 1);
+        std::fs::write(root.join("before-drop.txt"), b"x").unwrap();
+        drop(peer);
+        // Pending events, the forwarder and the OS watch all wind down with the loop.
+        assert!(matches!(join_within(server, Duration::from_secs(10)), Outcome::Disconnected));
+    }
+
+    #[test]
+    fn outbound_hello_advertises_live_file_watching() {
+        // SAA-333: the outbound agent now serves watches, so its hello must say so.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                std::io::Read::read_exact(&mut stream, &mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8(request).unwrap();
+            let key = text.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap().trim().to_string();
+            let accept = websocket::websocket_accept(&key);
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            let (opcode, hello) = read_test_ws_frame(&mut stream);
+            assert_eq!(opcode, 0x1);
+            let payload = br#"{"event":"authenticated"}"#;
+            let mut frame = vec![0x81, payload.len() as u8];
+            frame.extend_from_slice(payload);
+            stream.write_all(&frame).unwrap();
+            hello
+        });
+
+        let url = ServerUrl::parse(&format!("ws://127.0.0.1:{port}/ws/agent")).unwrap();
+        let outcome = connect_outbound(&config(Mode::Persistent), &url, Capabilities::for_agent(Mode::Persistent, config::AGENT_VERSION));
+        assert!(matches!(outcome, Ok(Outcome::Disconnected)));
+        let hello = json::decode(std::str::from_utf8(&server.join().unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            hello.get("capabilities").and_then(|caps| caps.get("files")).and_then(|files| files.get("watch")).and_then(Value::as_bool),
+            Some(true),
+            "{hello:?}"
+        );
     }
 
     #[test]

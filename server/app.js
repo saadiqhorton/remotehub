@@ -708,7 +708,7 @@ export async function createServer(config, { log = console.log } = {}) {
       ws.on('pong', () => { ws.isAlive = true; });
       route.sockets.add(ws);
       ws.on('close', () => route.sockets.delete(ws));
-      route.attach(ws, { store, log, agentPort: config.agentPort, helperDir: config.helperDir, helperOptions: config.helperOptions, hostStatus });
+      route.attach(ws, { store, log, agentPort: config.agentPort, helperDir: config.helperDir, helperOptions: config.helperOptions, hostStatus, registry });
     });
   });
 
