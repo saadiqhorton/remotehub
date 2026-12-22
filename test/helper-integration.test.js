@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { helperTokens } from '../server/helper-deploy.js';
+import { CWD_COMMAND, helperTokens } from '../server/helper-deploy.js';
 import { assertNoSecrets, HOME, row, sleep, startHelperFixture, waitFor } from './helpers/helper-fixture.js';
 
 // SAA-299 end to end: see test/helpers/helper-fixture.js for the production FileSession,
