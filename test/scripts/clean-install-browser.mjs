@@ -9,6 +9,8 @@
 // EXPECT_DESKTOP=real: a real VNC desktop (VNC_ADDR, VNC_PORT, VNC_PASSWORD, VNC_MARKER_FILE) and a real
 //   RDP desktop (RDP_ADDR, RDP_PORT, RDP_USER, RDP_PASSWORD, RDP_MARKER_FILE): click Desktop, wait for a
 //   drawn frame (non-black pixels), type `echo <marker> > <file>` and check the file on disk.
+// DESKTOP_PROOF=saa351: with EXPECT_DESKTOP=real, stop after first frame, idle keep-alive, and the
+//   typed marker (SAA-351 Compose clean-install bar). Skip clipboard and reconnect-chord checks.
 // EXPECT_DESKTOP=off: Desktop must be shown as not available, with a plain reason.
 import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';
 import { waitFirstFrameAndFocus, drawnFraction } from '../../harness/first-frame.mjs';
@@ -21,6 +23,7 @@ const OUT = process.env.OUT || 'clean-install-shots'; fs.mkdirSync(OUT, { recurs
 const HOST = process.env.HOST_NAME || 'CI SSH';
 const SSH_ADDR = process.env.SSH_ADDR || '127.0.0.1';
 const expectDesktop = process.env.EXPECT_DESKTOP || 'works';
+const desktopProof = process.env.DESKTOP_PROOF || 'full';
 const steps = []; const step = (name, pass, detail = '') => {
   steps.push({ name, pass, detail });
   console.log(`${pass ? 'PASS' : 'FAIL'} ${name}${detail ? `: ${detail}` : ''}`);
@@ -98,6 +101,12 @@ async function realDesktop(proto) {
   let got = null; for (let i = 0; i < 50 && got !== marker; i++) { await p.waitForTimeout(200); try { got = fs.readFileSync(markerReadFile, 'utf8').trim(); } catch {} }
   await shot(`${proto}-desktop-typed`);
   step(`${proto.toUpperCase()}: typed marker arrived`, got === marker, `${markerReadFile} says "${got}"`);
+  if (desktopProof === 'saa351') {
+    // SAA-351: Compose clean-install proves connect + first frame + typing. Clipboard and
+    // reconnect-chord instruction capture belong to SAA-347 and are not this ticket's bar.
+    await p.locator('.desktop-pane:visible').getByRole('button', { name: /close tab/i }).first().click().catch(() => {});
+    return;
+  }
 
   // Exercise native browser paste ordering through the real browser, RemoteHub, guacd and desktop.
   // Prime the remote clipboard first so the test proves NEW replaced stale remote content.
@@ -340,6 +349,6 @@ try {
 await browser.close();
 // Real result of every check in the job summary, so a green job never hides a failed desktop.
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-  `### ${process.env.SUMMARY_TITLE ?? `clean-install (${expectDesktop}${process.env.DESKTOPS ? `, ${process.env.DESKTOPS}` : ''})`}\n\n` +
+  `### ${process.env.SUMMARY_TITLE ?? `clean-install (${expectDesktop}${desktopProof !== 'full' ? `, ${desktopProof}` : ''}${process.env.DESKTOPS ? `, ${process.env.DESKTOPS}` : ''})`}\n\n` +
   steps.map((s) => `- **${s.pass ? 'PASS' : 'FAIL'}** ${s.name}${s.detail ? `: ${s.detail}` : ''}`.replace(/[\r\n]+/g, ' ')).join('\n') + '\n\n');
 process.exit(steps.every((s) => s.pass) ? 0 : 1);

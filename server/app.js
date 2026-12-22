@@ -94,6 +94,8 @@ function publicHost(host, { connected = false, live = null } = {}) {
     createdAt,
     updatedAt,
     agent: publicAgentStatus(host, connected),
+    // SAA-350: optional port for Check desktop options, even before desktop settings exist.
+    desktopPort: Number.isInteger(host.desktopPort) ? host.desktopPort : null,
     // SAA-302: server-held desktop settings; the password is never returned.
     desktop: publicDesktopSettings(host.desktop),
     // SAA-300: capabilities as negotiated right now (stored agentless baseline merged
@@ -331,7 +333,7 @@ export async function createServer(config, { log = console.log } = {}) {
     // Snapshot what the probes are based on (address + saved desktop
     // protocol/port). If any of it changes, or the host is removed, while the probes run,
     // the result describes something else and is not written.
-    const basis = (h) => JSON.stringify([h.address, h.desktop?.protocol ?? null, h.desktop?.port ?? null]);
+    const basis = (h) => JSON.stringify([h.address, h.desktop?.protocol ?? null, h.desktop?.port ?? null, h.desktopPort ?? null]);
     const before = basis(host);
     const [discovery] = await Promise.all([
       discoverDesktopBackends({ host: { ...host, desktop: host.desktop ? { ...host.desktop } : host.desktop }, extraPorts: config.discoveryPorts ?? {}, defaultPorts: config.discoveryDefaultPorts ?? DISCOVERY_DEFAULT_PORTS, probes: config.discoveryProbes ?? {} }),
@@ -360,7 +362,10 @@ export async function createServer(config, { log = console.log } = {}) {
   });
 
   api.put('/hosts/:id', async (req, res) => {
-    const before = store.getHost(req.params.id)?.address;
+    const previous = store.getHost(req.params.id);
+    if (!previous) return res.status(404).json({ error: 'Computer not found.' });
+    const before = previous.address;
+    const beforeDesktopPort = previous.desktopPort ?? null;
     const host = await store.updateHost(req.params.id, validateHost(req.body));
     if (!host) return res.status(404).json({ error: 'Computer not found.' });
     // SAA-304: a new address is a different machine; its RDP certificate is learned again.
@@ -374,7 +379,15 @@ export async function createServer(config, { log = console.log } = {}) {
       await store.setDesktopDiscovery(host.id, null);
       log(`desktop discovery cleared host=${host.id} (address changed)`);
     }
-    res.json({ host: viewHost(host) });
+    const nextDesktopPort = host.desktopPort ?? null;
+    if (beforeDesktopPort !== nextDesktopPort && host.desktopDiscovery) {
+      const matches = ['rdp', 'vnc'].some((p) => host.desktopDiscovery[p]?.available === true && host.desktopDiscovery[p].port === nextDesktopPort);
+      if (!matches) {
+        await store.setDesktopDiscovery(host.id, null);
+        log(`desktop discovery cleared host=${host.id} (desktop port changed)`);
+      }
+    }
+    res.json({ host: viewHost(store.getHost(host.id)) });
   });
 
   api.delete('/hosts/:id', async (req, res) => {
@@ -648,6 +661,10 @@ export async function createServer(config, { log = console.log } = {}) {
         const query = new URL(req.url, 'http://localhost').searchParams;
         const host = store.getHost(String(query.get('hostId') ?? ''));
         if (!host?.desktop) return refuse(DESKTOP_CLOSE.UNAVAILABLE, 'No desktop for this computer.');
+        const pageTraceId = query.get('pageTraceId');
+        const traceId = query.get('traceId');
+        const attempt = Number(query.get('attempt'));
+        const attemptCause = query.get('attemptCause');
         // SAA-305: the saved protocol must be a host capability and servable by guacd.
         const allowed = selectDesktopProtocol(viewHost(host), { [host.desktop.protocol]: protocolSupport.known(host.desktop.protocol) }, host.desktop.protocol);
         if (!allowed.protocol) return refuse(allowed.missing === 'plugin' ? DESKTOP_CLOSE.BACKEND_DOWN : DESKTOP_CLOSE.UNAVAILABLE, allowed.reason);
@@ -665,7 +682,7 @@ export async function createServer(config, { log = console.log } = {}) {
             if (result === 'changed') throw { code: RDP_CLOSE.CERT_CHANGED, reason: 'This computer looks different from last time. If you expected that, click “Trust this computer again”.' };
           },
         }) : null;
-        ws.bridge = attachDesktop(ws, { host, settings: host.desktop, guacd: config.guacd, size, fixedSize: browserFixedSize(query), log, timeouts: config.desktopTimeouts, preflight });
+        ws.bridge = attachDesktop(ws, { host, settings: host.desktop, guacd: config.guacd, size, fixedSize: browserFixedSize(query), pageTraceId, traceId, attempt, attemptCause, log, timeouts: config.desktopTimeouts, preflight });
       });
       return;
     }

@@ -92,7 +92,7 @@ export class Store {
 
   async addHost(fields) {
     const now = new Date().toISOString();
-    const { capabilities, ...rest } = fields ?? {};
+    const { capabilities, desktopPort, ...rest } = fields ?? {};
     const host = {
       id: randomBytes(8).toString('hex'),
       ...rest,
@@ -100,6 +100,7 @@ export class Store {
       createdAt: now,
       updatedAt: now,
     };
+    if (Number.isInteger(desktopPort)) host.desktopPort = desktopPort;
     this.data.hosts.push(host);
     await this.save();
     return host;
@@ -108,11 +109,13 @@ export class Store {
   async updateHost(id, fields) {
     const host = this.getHost(id);
     if (!host) return null;
-    const { capabilities, ...rest } = fields ?? {};
+    const { capabilities, desktopPort, ...rest } = fields ?? {};
     Object.assign(host, rest, { updatedAt: new Date().toISOString() });
     // Ordinary edits (the host dialog never sends capabilities) leave the stored
     // capabilities untouched; explicit capability updates are normalized first.
     if (capabilities !== undefined) host.capabilities = normalizeCapabilities(capabilities);
+    if (desktopPort === null) delete host.desktopPort;
+    else if (desktopPort !== undefined) host.desktopPort = desktopPort;
     await this.save();
     return host;
   }
@@ -162,7 +165,8 @@ export class Store {
     if (!host) return null;
     const next = { desktop, capabilities: normalizeCapabilities(capabilities) };
     if (preference !== undefined) next.desktopPreference = preference;
-    const before = { desktop: host.desktop, capabilities: host.capabilities, desktopPreference: host.desktopPreference, desktopDiscovery: host.desktopDiscovery, updatedAt: host.updatedAt };
+    if (desktop && Number.isInteger(desktop.port) && Number.isInteger(host.desktopPort)) next.desktopPort = desktop.port;
+    const before = { desktop: host.desktop, capabilities: host.capabilities, desktopPreference: host.desktopPreference, desktopDiscovery: host.desktopDiscovery, desktopPort: host.desktopPort, updatedAt: host.updatedAt };
     Object.assign(host, next, { updatedAt: new Date().toISOString() });
     if (clearDiscovery) delete host.desktopDiscovery;
     try {
@@ -171,6 +175,7 @@ export class Store {
       Object.assign(host, before);
       if (before.desktopPreference === undefined) delete host.desktopPreference;
       if (before.desktopDiscovery === undefined) delete host.desktopDiscovery;
+      if (before.desktopPort === undefined) delete host.desktopPort;
       throw err;
     }
     return host;

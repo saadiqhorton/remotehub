@@ -1,0 +1,182 @@
+# Fresh-checkout Compose + real VNC desktop (SAA-351).
+# GitHub-hosted Ubuntu only. Do not attach to or `down -v` remote-hub_remotehub-data.
+name: compose-clean-install
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compose-clean-install-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compose-clean-install:
+    name: Compose clean install (VNC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_PROJECT_NAME: remotehub-ci
+      SSH_PORT: "2222"
+      SSH_PASSWORD: ci-ssh-password-1
+      OWNER_PASSWORD: ci-owner-password-1
+      OUT: compose-clean-install-shots
+      VNC_PORT: "15901"
+      VNC_PASSWORD: civnc123
+      PRODUCTION_VOLUME: remote-hub_remotehub-data
+      CI_VOLUME: remotehub-ci_remotehub-data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install RemoteHub dependencies and browser
+        run: |
+          npm ci
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Start the SSH/SFTP fixture on the runner
+        run: |
+          # Bind on all interfaces: guacd/RemoteHub on the Compose bridge cannot
+          # reach a fixture that listens only on 127.0.0.x.
+          HARNESS_SSH_HOST=0.0.0.0 HARNESS_SSH_PASSWORD="$SSH_PASSWORD" \
+            nohup node harness/ssh-server.js "$SSH_PORT" > ssh-server.log 2>&1 &
+          for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$SSH_PORT") 2>/dev/null && break; sleep 0.2; done
+          (exec 3<>/dev/tcp/127.0.0.1/"$SSH_PORT")
+
+      - name: Start the real VNC desktop fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11vnc xterm xclip
+          mkdir -p "$HOME/vnchome"
+          nohup Xvfb :91 -screen 0 1024x768x24 -nolisten tcp -noreset > "$HOME/xvfb.log" 2>&1 &
+          sleep 1
+          (cd "$HOME/vnchome" && DISPLAY=:91 nohup xterm -geometry 100x30+20+20 -bg navy -fg white -e /bin/sh > "$HOME/xterm.log" 2>&1 &)
+          x11vnc -storepasswd "$VNC_PASSWORD" "$HOME/vncpass"
+          # -listen 0.0.0.0: the Compose bridge reaches this via host.docker.internal.
+          # Do not pass -localhost; a 127.0.0.x bind is unreachable from guacd.
+          nohup x11vnc -display :91 -listen 0.0.0.0 -rfbport "$VNC_PORT" -rfbauth "$HOME/vncpass" \
+            -forever -shared -noxdamage -no6 > "$HOME/x11vnc.log" 2>&1 &
+          for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$VNC_PORT") 2>/dev/null && break; sleep 0.2; done
+          (exec 3<>/dev/tcp/127.0.0.1/"$VNC_PORT")
+
+      - name: Assert CI Compose config never names the production volume
+        run: |
+          set -euo pipefail
+          config=$(docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml config --format json)
+          name=$(printf '%s' "$config" | jq -r .name)
+          volume=$(printf '%s' "$config" | jq -r '.volumes["remotehub-data"].name')
+          printf 'compose project=%s volume=%s\n' "$name" "$volume"
+          test "$name" = remotehub-ci
+          test "$volume" = "$CI_VOLUME"
+          test "$volume" != "$PRODUCTION_VOLUME"
+          if printf '%s' "$config" | grep -F -q "$PRODUCTION_VOLUME"; then
+            printf 'Merged Compose config still names %s\n' "$PRODUCTION_VOLUME" >&2
+            exit 1
+          fi
+
+      - name: Start RemoteHub and guacd with Docker Compose
+        timeout-minutes: 45
+        run: |
+          mkdir -p agent-build
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml \
+            up --build --detach --wait --wait-timeout 180
+
+      - name: Verify the running stack uses the CI volume only
+        run: |
+          set -euo pipefail
+          cid=$(docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml ps -q remotehub)
+          test -n "$cid"
+          mounted=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' "$cid")
+          printf 'remotehub data volume=%s\n' "$mounted"
+          test "$mounted" = "$CI_VOLUME"
+          test "$mounted" != "$PRODUCTION_VOLUME"
+          if docker volume inspect "$PRODUCTION_VOLUME" >/dev/null 2>&1; then
+            printf 'Production volume %s exists on this runner; CI must not create or use it.\n' "$PRODUCTION_VOLUME" >&2
+            exit 1
+          fi
+
+      - name: Verify VNC plugin handshake and copy setup code
+        run: |
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml exec -T remotehub \
+            node server/guacd-check.js
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml exec -T \
+            -e GUACD_HEALTH_PROTOCOL=vnc remotehub node server/guacd-check.js
+          mkdir -p data
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml exec -T remotehub \
+            node -e "process.stdout.write(require('node:fs').readFileSync('/app/data/SETUP-CODE.txt'))" \
+            > data/SETUP-CODE.txt
+          test -s data/SETUP-CODE.txt
+
+      - name: "Browser acceptance: SSH/SFTP fixture and real VNC through Compose"
+        run: |
+          SSH_ADDR=host.docker.internal VNC_ADDR=host.docker.internal EXPECT_SECURE_COOKIE=false \
+            VNC_MARKER_FILE="$HOME/vnchome/vnc-marker.txt" DESKTOPS=vnc \
+            EXPECT_DESKTOP=real DESKTOP_PROOF=saa351 BASE=http://127.0.0.1:8090 DATA_DIR=data \
+            node test/scripts/clean-install-browser.mjs
+
+      - name: Capture screenshots and sanitized logs
+        if: always()
+        run: |
+          set -euo pipefail
+          diagnostics=compose-clean-install-diagnostics
+          mkdir -p "$diagnostics"
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml ps > "$diagnostics/compose-ps.txt" 2>&1 || true
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml logs --no-color --timestamps > "$diagnostics/compose.log" 2>&1 || true
+          cp -f ssh-server.log "$HOME/xvfb.log" "$HOME/xterm.log" "$HOME/x11vnc.log" "$diagnostics/" 2>/dev/null || true
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          secrets = [os.environ.get(key, '') for key in ('SSH_PASSWORD', 'OWNER_PASSWORD', 'VNC_PASSWORD')]
+          setup_file = Path('data/SETUP-CODE.txt')
+          if setup_file.is_file():
+            secrets.append(setup_file.read_text(errors='replace').strip())
+          folder = Path('compose-clean-install-diagnostics')
+          compose_log = folder / 'compose.log'
+          if compose_log.is_file():
+            match = re.search(r'First-run setup code:\s+(\S+)', compose_log.read_text(errors='replace'))
+            if match:
+              secrets.append(match.group(1))
+          for path in folder.glob('*'):
+            if path.is_file() and not path.is_symlink():
+              text = path.read_text(errors='replace')
+              for secret in secrets:
+                if secret:
+                  text = text.replace(secret, '(secret removed)')
+              path.write_text(text)
+          PY
+
+      - name: Upload screenshots and sanitized logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-clean-install
+          path: |
+            compose-clean-install-shots
+            compose-clean-install-diagnostics
+          if-no-files-found: warn
+
+      - name: Stop the CI Compose stack
+        if: always()
+        run: |
+          set -euo pipefail
+          cid=$(docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml ps -q remotehub || true)
+          mounted=""
+          if [[ -n "$cid" ]]; then
+            mounted=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' "$cid" || true)
+          fi
+          if [[ "$mounted" == "$PRODUCTION_VOLUME" ]]; then
+            printf 'Refusing docker compose down -v: this run attached to %s.\n' "$PRODUCTION_VOLUME" >&2
+            docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml down --remove-orphans
+            exit 1
+          fi
+          docker compose -p remotehub-ci -f compose.yaml -f deploy/compose-ci.yaml down -v --remove-orphans

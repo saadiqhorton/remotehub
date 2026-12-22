@@ -30,16 +30,27 @@ export function validatePort(value) {
   return port;
 }
 
+export function validateOptionalPort(value, label = 'Desktop port') {
+  if (value === undefined || value === null || value === '') return null;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ValidationError(`${label} must be a number between 1 and 65535.`);
+  }
+  return port;
+}
+
 export function validateHost(body) {
   if (!body || typeof body !== 'object') throw new ValidationError('Computer details are required.');
   const username = text(body.username, 'Username', 64);
   if (!USERNAME.test(username)) throw new ValidationError('Username cannot contain spaces, @, :, or slashes.');
-  return {
+  const host = {
     name: text(body.name, 'Name', 64),
     address: validateAddress(body.address),
     port: validatePort(body.port),
     username,
   };
+  if ('desktopPort' in body) host.desktopPort = validateOptionalPort(body.desktopPort, 'Desktop port');
+  return host;
 }
 
 export function validateOwnerPassword(value) {

@@ -3,18 +3,52 @@
 ## One-command Docker Compose deployment (hosting computer)
 
 Install Docker Engine with the Compose plugin on the **computer that hosts RemoteHub**.
-Docker is not needed on any SSH, SFTP, RDP, or VNC target.
+Docker is not needed on any SSH, SFTP, RDP, or VNC target. This is the supported
+Desktop install: Compose starts RemoteHub and the pinned guacd build together.
 
-From a fresh checkout, start the RemoteHub server and its compatible guacd build with:
+### First install (any checkout)
+
+From a clone of this repository, including a feature branch or CI:
 
 ```sh
-docker compose up --build -d --wait
+docker compose up --build --detach --wait
 ```
 
 Open <http://127.0.0.1:8090>. On the first run, RemoteHub prints a one-time setup code;
 retrieve it with `docker compose logs remotehub` and use it to create the owner account.
 The server and guacd health checks must both report `healthy` (`docker compose ps`).
 The first startup builds the pinned Apache guacd source and can take several minutes.
+
+Compose uses the fixed `remote-hub` project name and the pinned volume
+`remote-hub_remotehub-data`. `bash deploy/production.sh` is not this command: it
+refuses anything that is not a clean, up-to-date `main`.
+
+### Production updates
+
+On a host that already runs this stack, only a clean, up-to-date `main` may change
+it. The production command checks the branch, working tree, and `origin/main`
+commit before it can change the running stack. After updating that checkout with
+`git switch main && git pull --ff-only origin main`:
+
+```sh
+bash deploy/production.sh
+```
+
+That script is the production-update guard, not the first-install command. It
+runs `docker compose -p remote-hub up --build --detach --wait`.
+
+Application state lives in the pinned volume `remote-hub_remotehub-data`, independent
+of the project name or checkout folder. Before the first deploy on an existing host,
+confirm that is the volume holding your data (`docker volume ls | grep remotehub-data`)
+and that `docker compose ls -a` reports the running stack as `remote-hub`. If an older
+checkout left the data under a differently named volume (for example
+`remotehub_remotehub-data`), move it before deploying:
+`docker run --rm -v OLD:/from -v remote-hub_remotehub-data:/to alpine sh -c 'cp -a /from/. /to/'`.
+
+CI and disposable experiments must use [`compose-ci.yaml`](compose-ci.yaml) (project
+`remotehub-ci`, volume `remotehub-ci_remotehub-data`) so they never attach to or
+`docker compose down -v` the live volume. Do not run `docker compose down -v`
+against the `remote-hub` project.
 
 The default host binding is `127.0.0.1:8090`, suitable for the local HTTP quick start or a
 reverse proxy on the same computer. Set `REMOTEHUB_PORT` to change the host port. The local
@@ -44,8 +78,8 @@ make outbound connections to the authorized RDP/VNC targets. Do not add a `ports
 for guacd or route its port through a reverse proxy. SSH Terminal and SFTP Files continue
 to connect directly from RemoteHub to target machines.
 
-Application state (owner account, saved hosts, and trusted host keys) lives in the named
-`remotehub-data` volume and survives container rebuilds and `docker compose down`. Back up
+Application state (owner account, saved hosts, and trusted host keys) lives in the
+`remote-hub_remotehub-data` volume and survives container rebuilds and `docker compose down`. Back up
 that volume before moving the host. `docker compose down -v` deletes the volume and all
 saved state.
 
@@ -103,7 +137,8 @@ the proxy; this app speaks plain HTTP on `127.0.0.1:8090`.
 4. **Proxy config** — pick one:
    - **Caddy:** copy [`Caddyfile`](Caddyfile), change `remotehub.example.com` to your domain, reload Caddy.
    - **nginx:** copy [`nginx.conf`](nginx.conf), replace `YOUR_DOMAIN`, enable TLS certs, reload nginx.
-5. **Start RemoteHub** — `npm start` on this machine.
+5. **Start RemoteHub** — `docker compose up --build --detach --wait` (supported Desktop
+   install) or `npm start` (alternative; Desktop needs a separately installed guacd).
 6. Open `https://your-domain` and log in.
 
 Caddy obtains certificates automatically when ports 80/443 are reachable
@@ -127,9 +162,12 @@ Allow **8090** only from that proxy IP. Point the proxy’s upstream at
 You normally do **not** need `ALLOWED_ORIGINS` — RemoteHub accepts requests whose
 `Origin` matches the `Host` / `X-Forwarded-Host` the proxy sends.
 
-## Desktop (optional, non-Compose setup)
+## Desktop (optional, `npm start` only)
 
-Desktop sessions need the guacd sidecar. See [`guacd.md`](guacd.md). Without it the terminal deployment above is unchanged. Never route guacd's port through the proxy.
+The Compose install starts guacd for you. For `npm start`, Desktop sessions need a
+separately installed guacd sidecar. See [`guacd.md`](guacd.md). `npm start` does not
+start guacd. Without it the terminal deployment above is unchanged. Never route
+guacd's port through the proxy.
 
 
 ### Remote MCP OAuth

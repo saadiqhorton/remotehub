@@ -690,6 +690,58 @@ function disposeAllSessions() {
 
 // ── Host dialog ──────────────────────────────────────────────────
 
+function desktopPortValue(host) {
+  if (Number.isInteger(host?.desktop?.port)) return host.desktop.port;
+  if (Number.isInteger(host?.desktopPort)) return host.desktopPort;
+  return '';
+}
+
+function optionalPortField(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const port = Number(raw);
+  return Number.isInteger(port) ? port : raw;
+}
+
+let desktopPortLoaded = '';
+
+function desktopPortDirty(form) {
+  if (!form.elements.desktopPort) return false;
+  return String(optionalPortField(form.elements.desktopPort.value)) !== String(optionalPortField(desktopPortLoaded));
+}
+
+function syncDesktopFields() {
+  const protocol = $('host-form')?.elements?.desktopProtocol?.value;
+  const domainField = $('desktop-domain-field');
+  if (domainField) domainField.hidden = protocol !== 'rdp';
+}
+
+function fillDesktopFields(form, host) {
+  desktopPortLoaded = desktopPortValue(host) === '' ? '' : String(desktopPortValue(host));
+  if (form.elements.desktopPort) form.elements.desktopPort.value = desktopPortLoaded;
+  if (form.elements.desktopProtocol) form.elements.desktopProtocol.value = host?.desktop?.protocol || '';
+  if (form.elements.desktopUsername) form.elements.desktopUsername.value = host?.desktop?.username || '';
+  if (form.elements.desktopDomain) form.elements.desktopDomain.value = host?.desktop?.domain || '';
+  const clearBtn = $('clear-desktop-btn');
+  if (clearBtn) clearBtn.hidden = !host?.desktop;
+  syncDesktopFields();
+}
+
+function desktopSettingsFromForm(form) {
+  const protocol = form.elements.desktopProtocol?.value;
+  if (!protocol) return null;
+  const body = { protocol };
+  const port = optionalPortField(form.elements.desktopPort?.value);
+  if (port !== '') body.port = port;
+  const username = String(form.elements.desktopUsername?.value ?? '').trim();
+  if (username) body.username = username;
+  if (protocol === 'rdp') {
+    const domain = String(form.elements.desktopDomain?.value ?? '').trim();
+    if (domain) body.domain = domain;
+  }
+  return body;
+}
+
 function openHostDialog(host = null) {
   state.editingHost = host;
   state.issuedAgentToken = null;
@@ -700,6 +752,7 @@ function openHostDialog(host = null) {
   form.elements.address.value = host?.address || '';
   form.elements.port.value = host?.port || 22;
   form.elements.username.value = host?.username || '';
+  fillDesktopFields(form, host);
   $('host-dialog-kicker').textContent = host ? 'Edit computer' : 'New computer';
   $('host-dialog-title').textContent = host ? host.name : 'Add a machine';
   $('host-save-btn').textContent = host ? 'Save changes' : 'Save computer';
@@ -726,20 +779,57 @@ async function saveHost(event) {
     port: form.elements.port.value,
     username: form.elements.username.value,
   };
+  if (desktopPortDirty(form)) body.desktopPort = optionalPortField(form.elements.desktopPort.value);
+  const desktop = desktopSettingsFromForm(form);
   const editing = state.editingHost;
   $('host-save-btn').disabled = true;
   try {
-    const { host } = editing
+    let { host } = editing
       ? await api(`/api/hosts/${editing.id}`, { method: 'PUT', body })
       : await api('/api/hosts', { method: 'POST', body });
+    state.editingHost = host;
+    if (!editing) {
+      $('host-dialog-kicker').textContent = 'Edit computer';
+      $('host-dialog-title').textContent = host.name;
+      $('host-save-btn').textContent = 'Save changes';
+      $('delete-host-btn').hidden = false;
+    }
+    if (desktop) {
+      ({ host } = await api(`/api/hosts/${host.id}/desktop`, { method: 'PUT', body: desktop }));
+      state.editingHost = host;
+    } else if (editing?.desktop) {
+      ({ host } = await api(`/api/hosts/${host.id}/desktop`, { method: 'DELETE' }));
+      state.editingHost = host;
+    }
     await loadHosts();
     for (const session of state.sessions) if (session.host.id === host.id) session.updateHost(host);
     $('host-dialog').close();
     render();
   } catch (error) {
+    await loadHosts().catch(() => {});
     setHostError(error.message);
+    render();
   } finally {
     $('host-save-btn').disabled = false;
+  }
+}
+
+async function clearDesktopSettings() {
+  const host = state.editingHost;
+  if (!host?.desktop) return;
+  const button = $('clear-desktop-btn');
+  if (button) button.disabled = true;
+  try {
+    const { host: updated } = await api(`/api/hosts/${host.id}/desktop`, { method: 'DELETE' });
+    await loadHosts();
+    state.editingHost = state.hosts.find((item) => item.id === host.id) || updated;
+    fillDesktopFields($('host-form'), state.editingHost);
+    for (const session of state.sessions) if (session.host.id === host.id) session.updateHost(state.editingHost);
+    render();
+  } catch (error) {
+    setHostError(error.message);
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 
@@ -985,6 +1075,8 @@ function wire() {
   $('host-form').addEventListener('submit', saveHost);
   $('host-cancel-btn').addEventListener('click', () => $('host-dialog').close());
   $('delete-host-btn').addEventListener('click', deleteHost);
+  $('clear-desktop-btn')?.addEventListener('click', clearDesktopSettings);
+  $('host-form').elements.desktopProtocol?.addEventListener('change', syncDesktopFields);
   $('forget-fingerprint-btn').addEventListener('click', forgetFingerprint);
   $('issue-agent-btn').addEventListener('click', issueAgentCredential);
   $('revoke-agent-btn').addEventListener('click', revokeAgentCredential);

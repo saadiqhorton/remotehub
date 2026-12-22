@@ -87,6 +87,16 @@ let nextDesktopId = 0;
 // SAA-352: guacd rounds the width to even and a target may round a little more.
 function nearSize(a, width, height) { return Math.abs(a.width - width) <= 8 && Math.abs(a.height - height) <= 8; }
 
+function createDesktopTraceId() {
+  try {
+    const id = globalThis.crypto?.randomUUID?.();
+    if (typeof id === 'string' && /^[a-z0-9-]{8,64}$/i.test(id)) return id;
+  } catch { /* diagnostics must never block a connection */ }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+const PAGE_TRACE_ID = createDesktopTraceId();
+
 
 export class DesktopSession {
   #heldPassword = ''; // SAA-347: page memory only; cleared on Disconnect, close tab, logout
@@ -112,6 +122,9 @@ export class DesktopSession {
     createSoundChannel = (options) => new AgentSoundChannel(options),
   }) {
     this.id = `desktop-${++nextDesktopId}`;
+    this.pageTraceId = PAGE_TRACE_ID; // shared by every desktop session created in this page
+    this.traceId = createDesktopTraceId(); // diagnostic identity for this logical session; reused across retries
+    this.tunnelAttempt = 0;
     this.host = host;
     this.surfaceType = 'desktop';
     this.state = 'idle';
@@ -179,7 +192,6 @@ export class DesktopSession {
         el('div', { class: 'overlay-actions' }, this.trustCertButton, this.closeButton)));
     this.captureButton = el('button', { type: 'button', class: 'btn desktop-capture', onclick: () => this.inputCapture.enter() }, 'Capture input');
     this.releaseCaptureButton = el('button', { type: 'button', class: 'btn desktop-release-capture', hidden: true, onclick: () => this.inputCapture.exit() }, 'Release input');
-    this.fullscreenCaptureButton = el('button', { type: 'button', class: 'btn desktop-fullscreen-capture', hidden: true, onclick: () => this.inputCapture.enter({ fullscreen: true }) }, 'Full-screen capture');
     this.captureStatus = el('span', { class: 'desktop-capture-status', role: 'status', 'aria-live': 'polite' });
     this.modifierProfileSelect = el('select', { class: 'desktop-modifier-profile', 'aria-label': 'Remote Win or Command key', onchange: () => {
       this.releaseInput(); // Release the old mapping before changing the meaning of a held key.
@@ -196,7 +208,7 @@ export class DesktopSession {
     this.toolbar = el('div', { class: 'desktop-toolbar', onmouseenter: () => { this.toolbarHovered = true; this.revealToolbar(); },
       onmouseleave: () => { this.toolbarHovered = false; this.hideToolbarSoon(TOOLBAR_LEAVE_MS); },
       onfocusin: () => this.revealToolbar(), onfocusout: () => this.hideToolbarSoon(TOOLBAR_LEAVE_MS) },
-      this.captureStatus, this.modifierProfileLabel, this.soundButton, this.captureButton, this.fullscreenCaptureButton, this.releaseCaptureButton, this.disconnectButton);
+      this.captureStatus, this.modifierProfileLabel, this.soundButton, this.captureButton, this.releaseCaptureButton, this.disconnectButton);
     this.viewport = el('div', { class: 'desktop-viewport' }, this.canvas);
     this.pane = el('div', { class: 'pane desktop-pane bracketed', role: 'tabpanel', id: `pane-${this.id}`, tabindex: '-1', 'data-state': 'idle' },
       this.viewport, this.toolbarHandle, this.toolbar, this.overlay);
@@ -332,10 +344,11 @@ export class DesktopSession {
     this.wasLive = false;
     const typed = this.isRdp ? '' : (this.connectPassword.value || '');
     if (typed) this.#heldPassword = typed;
-    this.openTunnel();
+    this.openTunnel('user');
   }
 
-  openTunnel() {
+  openTunnel(attemptCause = 'user') {
+    const attempt = ++this.tunnelAttempt;
     this.inputCapture.exit();
     this.rdpSoundLive = false; // a new connection proves RDP sound afresh
     // A new client has no remote key state. Reset Guac's physical-key and modifier
@@ -359,7 +372,7 @@ export class DesktopSession {
     else this.setState('connecting', 'reconnecting-now', 'Reconnecting to the desktop…');
     let tunnel;
     const size = this.fixedSize ?? this.viewportSize();
-    try { tunnel = this.createTunnel({ host: this.host, ...size, dpi: 96, password, ...(this.fixedSize ? { fixed: true } : {}) }); }
+    try { tunnel = this.createTunnel({ host: this.host, ...size, dpi: 96, password, pageTraceId: this.pageTraceId, traceId: this.traceId, attempt, attemptCause, ...(this.fixedSize ? { fixed: true } : {}) }); }
     catch { this.setState('unavailable', 'no-tunnel', 'Desktop is unavailable. Reload the page and try again.'); return; }
     this.tunnel = tunnel;
     this.watchResize(size.width, size.height, { handshake: true });
@@ -416,6 +429,7 @@ export class DesktopSession {
     };
     tunnel.onclose = (event) => {
       if (this.tunnel !== tunnel) return;
+      globalThis.console?.info?.(`[RemoteHub desktop] page=${this.pageTraceId} trace=${this.traceId} attempt=${attempt} cause=${attemptCause} browser-close=${event?.code} opened=${event?.opened === true}`);
       this.inputCapture.exit();
       if (this.client) this.client.disconnect();
       this.endResizeWatch();
@@ -599,7 +613,7 @@ export class DesktopSession {
     this.cancelReconnect();
     if (this.disposed || !this.autoReconnecting || this.tunnel) return;
     this.reconnectAttempt += 1;
-    this.openTunnel();
+    this.openTunnel('auto-retry');
   }
 
   // A reconnect is pending (countdown or waiting for network) and no attempt is in flight.
@@ -1068,7 +1082,7 @@ export class DesktopSession {
     // Same as an automatic reconnect: held sign-in answers and the 5-minute budget carry over.
     if (!this.autoReconnecting) { this.budgetUsedMs = 0; this.budgetSince = Date.now(); }
     this.autoReconnecting = true;
-    this.openTunnel();
+    this.openTunnel('resize-fallback');
     this.setState('connecting', 'resize-fallback', RESIZE_FALLBACK_MESSAGE);
   }
 
@@ -1165,8 +1179,6 @@ export class DesktopSession {
     this.releaseCaptureButton.hidden = !capture.requested;
     // Capture changes the scale rule (it may upscale), not the remote size.
     if (capture.requested !== this.captureWasRequested) { this.captureWasRequested = capture.requested; this.applyScale(); }
-    this.fullscreenCaptureButton.hidden = this.state !== 'ready' || capture.requested;
-    this.fullscreenCaptureButton.disabled = capture.pending;
     this.modifierProfileLabel.hidden = this.state !== 'ready';
     // Sound: RDP desktops send it; another desktop shows the toggle once it does.
     // Every desktop can have sound (RDP or the agent), so its place is always reserved.
@@ -1180,7 +1192,7 @@ export class DesktopSession {
     this.captureStatus.textContent = this.captureStatus.title = capture.state === 'locked'
       ? 'Keyboard lock active. Some system shortcuts may still act locally.' + exit
       : capture.state === 'partial'
-        ? 'Partial capture. ' + capture.detail + ' System shortcuts may act locally.' + exit
+        ? capture.detail + exit
         : capture.state === 'entering'
           ? 'Requesting input capture…' + exit
           : (capture.detail || (this.state === 'ready' ? 'Capture input to send more shortcuts to this desktop.' : ''));

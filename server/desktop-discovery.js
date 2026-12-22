@@ -64,18 +64,23 @@ function clean(result, port, now) {
   return out;
 }
 
-/** Ports to probe for one protocol, in priority order: owner-saved, server-configured, default. */
+/** Ports to probe for one protocol, in priority order: owner-saved, entered, server-configured, default. */
 export function discoveryPortsFor(protocol, host, { extraPorts = {}, defaultPorts = DISCOVERY_DEFAULT_PORTS } = {}) {
   const saved = host?.desktop?.protocol === protocol && Number.isInteger(host.desktop.port) ? host.desktop.port : null;
+  const entered = Number.isInteger(host?.desktopPort) ? host.desktopPort : null;
+  // SAA-350: an entered desktop port replaces the protocol default so Check desktop options
+  // can be pointed away from 5900/3389. A protocol-specific saved port still also tries the default.
+  if (Number.isInteger(entered)) return [...new Set([saved, entered, extraPorts[protocol]].filter((p) => Number.isInteger(p)))];
   return [...new Set([saved, extraPorts[protocol], defaultPorts[protocol]].filter((p) => Number.isInteger(p)))];
 }
 
 /**
- * Probe a host for RDP and VNC. Each protocol is checked on its default port, on any port
- * the owner saved for that protocol on the host, and on DESKTOP_DISCOVERY_PORTS (server
- * config). Never on a port from the request. The result per protocol is the first available
- * candidate (saved > configured > default; for RDP a TLS one before a no-TLS one), else the
- * highest-priority failure; `tried` lists every port checked.
+ * Probe a host for RDP and VNC. Each protocol is checked on the owner-saved port, on
+ * DESKTOP_DISCOVERY_PORTS (server config), and on the protocol default — unless the owner
+ * entered a desktop port, which replaces the default so checks can be pointed off 5900.
+ * Never on a port from the request. The result per protocol is the first available
+ * candidate (saved > entered > configured > default; for RDP a TLS one before a no-TLS
+ * one), else the highest-priority failure; `tried` lists every port checked.
  * @param {object} opts
  * @param {{ address: string, desktop?: { protocol?: string, port?: number } }} opts.host
  * @param {{ rdp?: number, vnc?: number }} [opts.extraPorts] DESKTOP_DISCOVERY_PORTS

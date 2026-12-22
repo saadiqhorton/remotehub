@@ -25,22 +25,45 @@ logged.
 
 ## Run it
 
+The supported Desktop install is Docker Compose. On the computer that hosts RemoteHub,
+install [Docker Engine](https://docs.docker.com/engine/install/) with the Compose plugin,
+clone this repository, then:
+
+```sh
+docker compose up --build --detach --wait
+```
+
+Open <http://127.0.0.1:8090>. On the first run, retrieve the owner setup code with
+`docker compose logs remotehub` and enter it with a new owner password.
+
+That command works from a fresh clone, including a feature branch. Compose starts
+RemoteHub and a pinned guacd build so Desktop can connect; guacd is reachable only on
+the private Compose network and has no published host port. The first start builds
+guacd from source and can take several minutes. Application state lives in the
+`remote-hub_remotehub-data` volume. Docker is not required on target computers. On
+macOS and Windows, use Docker Desktop with Linux containers.
+
+See [`deploy/README.md`](deploy/README.md#one-command-docker-compose-deployment-hosting-computer)
+for configuration, health checks, persistence, reverse proxy, and production updates.
+
+### Production updates
+
+On a host that already runs this stack, update only from a clean, up-to-date `main`:
+
+```sh
+bash deploy/production.sh
+```
+
+The script refuses a feature branch, a dirty checkout, or a `main` that is not exactly
+`origin/main`. It is the production-update guard, not the first-install command.
+
+### Alternative: `npm start` (no auto-started guacd)
+
 ```sh
 npm install
 cp .env.example .env   # optional; defaults match without a file
 npm start
 ```
-
-### Run the full stack with Docker Compose
-
-On the computer hosting RemoteHub, install Docker Engine with the Compose plugin, then run
-`docker compose up --build -d --wait` from the repository root. Open <http://127.0.0.1:8090> and
-retrieve the first-run owner setup code with `docker compose logs remotehub`. Compose starts
-the server and a pinned guacd build; guacd is reachable only on the private Compose network
-and has no published host port. The `remotehub-data` volume preserves the owner account,
-hosts, and trusted SSH host keys. Docker is not required on target computers. See
-[`deploy/README.md`](deploy/README.md#one-command-docker-compose-deployment-hosting-computer)
-for configuration, health checks, persistence, and the follow-on milestone sequence.
 
 Open `http://localhost:8090`. On first run the server prints a **setup code** in its console (also saved to
 `data/SETUP-CODE.txt`). Enter it with a new owner password to create the account.
@@ -49,11 +72,30 @@ Forgot the owner password? `npm run reset-owner` clears it (saved hosts are kept
 
 Settings are environment variables — see [.env.example](.env.example).
 
-**Desktop (VNC/RDP)** needs [guacd](deploy/guacd.md). The Docker Compose deployment starts
-the tested guacd build automatically. For a direct `npm start` deployment, install and
-configure guacd separately and set `GUACD_ENABLED=1`; without guacd, Terminal and Files still
-work while Desktop stays unavailable with a plain explanation. Target computers do not need
-Docker. One-command guacd installation for direct npm deployments remains tracked separately.
+**Desktop (VNC/RDP)** on this path needs a separately installed [guacd](deploy/guacd.md)
+and `GUACD_ENABLED=1`. `npm start` does not start guacd. Without it, Terminal and Files
+still work while Desktop stays unavailable with a plain explanation. Target computers
+do not need Docker. One-command guacd installation for this path is tracked separately.
+
+### VNC desktop performance
+
+VNC desktop sessions ship tuned for responsiveness on animated desktops (e.g. compositors like
+Hyprland): guacd is told to use 16-bit color, compression level 3, and no VNC audio
+([Apache Guacamole configuration reference](https://guacamole.apache.org/doc/gug/configuring-guacamole.html)).
+To tune or restore previous behavior, set these server-side environment variables on the
+`remotehub` service (values are server-side only, never exposed to the browser):
+
+```yaml
+services:
+  remotehub:
+    environment:
+      REMOTEHUB_VNC_COLOR_DEPTH: "24"   # 8|16|24|32; 24 restores full color, 8 is fastest
+      REMOTEHUB_VNC_COMPRESSION: "0"    # 0-9; 0 disables compression
+      REMOTEHUB_VNC_QUALITY: "5"        # 0-9 lossy JPEG; unset keeps lossless-only
+```
+
+Then `docker compose up -d` to apply. Lower values reduce the screen data guacd and the VNC
+server must encode and send, which is the main driver of input-to-display lag.
 
 ## Behind a reverse proxy
 

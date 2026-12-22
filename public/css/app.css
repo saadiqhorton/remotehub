@@ -27,7 +27,7 @@ body {
 h1, h2, h3 { font-family: var(--font-display); font-weight: var(--font-weight-bold); margin: 0; }
 p { margin: 0; }
 code { font-family: var(--font-mono); }
-button, input { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
 ::selection { background: var(--color-accent); color: var(--on-accent); }
 :focus-visible { outline: 1px solid var(--color-accent-ink); outline-offset: 2px; }
 
@@ -86,7 +86,7 @@ kbd {
 .btn[aria-pressed="true"] { border-color: var(--color-accent-ink); color: var(--color-accent-ink); }
 
 /* Inputs */
-input[type="text"], input[type="password"], input[type="search"], input[type="number"], input:not([type]) {
+input[type="text"], input[type="password"], input[type="search"], input[type="number"], input:not([type]), select {
   width: 100%;
   padding: 10px 12px;
   background: var(--field-bg);
@@ -94,8 +94,10 @@ input[type="text"], input[type="password"], input[type="search"], input[type="nu
   color: var(--color-cream);
   font-size: var(--text-sm);
   outline: none;
+  border-radius: 0;
 }
-input:focus { border-color: var(--color-accent-ink); }
+input:focus, select:focus { border-color: var(--color-accent-ink); }
+select option { background: var(--color-surface); color: var(--color-cream); }
 input::placeholder { color: var(--color-muted); opacity: 0.8; }
 input[type="search"]::-webkit-search-cancel-button { filter: grayscale(1); }
 
@@ -103,6 +105,8 @@ input[type="search"]::-webkit-search-cancel-button { filter: grayscale(1); }
 .field-row { display: flex; gap: 12px; }
 .field-grow { flex: 1; }
 .field-port { width: 96px; flex-shrink: 0; }
+.desktop-box .field-port { width: 132px; }
+.desktop-box .field-port .label { white-space: nowrap; }
 .form-error {
   border-left: 2px solid var(--color-accent-ink);
   padding: 2px 0 2px 10px;
@@ -529,15 +533,17 @@ button.files-crumb:hover:not(:disabled) { color: var(--color-accent-ink); }
 /* Dialogs */
 .dialog {
   width: min(500px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
   padding: 0;
   background: var(--color-surface);
   color: var(--color-cream);
   border: 1px solid var(--color-border);
 }
 .dialog::backdrop { background: color-mix(in srgb, var(--color-bg) 75%, transparent); }
+.dialog form { display: flex; flex-direction: column; min-height: 0; max-height: calc(100vh - 32px); }
 .dialog-head { display: grid; gap: 8px; padding: 26px 26px 0; }
 .dialog-head h2 { font-size: 30px; line-height: 1.05; letter-spacing: -0.02em; }
-.dialog-body { display: grid; gap: 16px; padding: 22px 26px; }
+.dialog-body { display: grid; gap: 16px; padding: 22px 26px; overflow-y: auto; min-height: 0; }
 .dialog-foot { display: flex; align-items: center; gap: 8px; padding: 14px 26px; border-top: 1px solid var(--color-border); }
 .spacer { flex: 1; }
 .close-session-dialog { width: min(440px, calc(100vw - 32px)); }
@@ -567,6 +573,8 @@ button.files-crumb:hover:not(:disabled) { color: var(--color-accent-ink); }
 .close-session-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--color-border); padding-top: 14px; }
 .fingerprint-box { display: grid; gap: 8px; justify-items: start; }
 .fingerprint-box code { font-size: var(--text-xs); color: var(--color-cream); word-break: break-all; }
+.desktop-box { display: grid; gap: 10px; justify-items: stretch; border-top: 1px solid var(--color-border); padding-top: 12px; }
+.desktop-box .hint { margin: 0; }
 .agent-box { display: grid; gap: 8px; justify-items: start; border-top: 1px solid var(--color-border); padding-top: 12px; }
 .agent-status { display: flex; align-items: center; gap: 8px; margin: 0; font-size: var(--text-xs); letter-spacing: var(--tracking-wide); text-transform: uppercase; color: var(--color-cream); }
 .agent-details { margin: 6px 0 0; font-size: var(--text-xs); color: var(--color-muted, inherit); overflow-wrap: anywhere; }
