@@ -83,6 +83,13 @@ impl Capabilities {
         }
     }
 
+    /// The same report with `desktop.nativeStream` set to what this host can serve right now.
+    /// Only the outbound connection asks, because only it serves the desktop stream.
+    pub fn with_native_stream(mut self, available: bool) -> Capabilities {
+        self.desktop.native_stream = available;
+        self
+    }
+
     pub fn to_value(&self) -> Value {
         Value::object(vec![
             ("version", Value::Number(self.version as f64)),

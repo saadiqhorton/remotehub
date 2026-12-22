@@ -23,6 +23,7 @@ use crate::audio;
 use crate::capabilities::Capabilities;
 use crate::config::{self, Config, Mode};
 use crate::commands;
+use crate::desktop;
 use crate::files;
 use crate::helper;
 use crate::json::Value;
@@ -274,6 +275,14 @@ impl UntrustedCertificate {
 
 fn connect_outbound(config: &Config, server: &ServerUrl, capabilities: Capabilities) -> Result<Outcome, OutboundError> {
     let mut transport = websocket::connect(server, config.tls_ca.as_deref(), config.tls_insecure).map_err(OutboundError::Io)?;
+    // Probed on every connect: a display that appears after boot is advertised on the next one.
+    let capabilities = match desktop::probe() {
+        Ok(()) => capabilities.with_native_stream(true),
+        Err(error) => {
+            eprintln!("{}: desktop streaming unavailable: {error}", config::AGENT_NAME);
+            capabilities.with_native_stream(false)
+        }
+    };
     let mut session = Session::new(config, capabilities);
     if let (Some(host_id), Some(token)) = (config.host_id.clone(), config.token.clone()) {
         session.hello = session.hello.clone().with_registration(host_id, token);
@@ -425,13 +434,24 @@ struct Session<'a> {
     authenticated: Option<Arc<AtomicBool>>,
     /// Starts sound capture for `audio.start` (tests substitute a fake recorder).
     start_audio: fn() -> io::Result<audio::Capture>,
+    /// Starts the desktop stream for `screen.start` (tests substitute a fake backend).
+    start_screen: fn(desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>,
 }
 
 impl<'a> Session<'a> {
     fn new(config: &'a Config, capabilities: Capabilities) -> Session<'a> {
         let hello = Hello::current(config.mode, capabilities.clone());
         let system = SystemInfo::collect(config.mode);
-        Session { config, capabilities, hello, system, required_token: None, authenticated: None, start_audio: audio::Capture::start }
+        Session {
+            config,
+            capabilities,
+            hello,
+            system,
+            required_token: None,
+            authenticated: None,
+            start_audio: audio::Capture::start,
+            start_screen: desktop::start,
+        }
     }
 
     fn requiring_token(mut self, token: &str) -> Session<'a> {
@@ -589,6 +609,9 @@ impl<'a> Session<'a> {
         let mut completed_response: Option<Response> = None;
         // Sound capture for this connection (`audio.start`); dropped on stop or disconnect.
         let mut sound: Option<audio::Capture> = None;
+        // Desktop stream for this connection (`screen.start`) and when it started. Dropping it stops
+        // the encoder and releases any held keys, on `screen.stop`, a restart, or a lost connection.
+        let mut screen: Option<(desktop::Session, Instant)> = None;
         loop {
             // Watch events go out between reads; a read wakes at most WATCH_POLL later.
             while let Ok(event) = events.try_recv() {
@@ -610,6 +633,27 @@ impl<'a> Session<'a> {
                     sound = None;
                     transport.write_message(&protocol::audio_end_event(&reason))?;
                 }
+            }
+            // Desktop frames go out the same way: the encoder's queue is bounded, so this never
+            // grows past about a second of video.
+            let mut screen_ended = None;
+            if let Some((session, started)) = screen.as_mut() {
+                while let Some(event) = session.try_next() {
+                    match event {
+                        desktop::ScreenEvent::Frame(unit) => {
+                            let ts = started.elapsed().as_millis() as u64;
+                            transport.write_message(&protocol::screen_frame_event(&unit, ts))?;
+                        }
+                        desktop::ScreenEvent::End(reason) => {
+                            screen_ended = Some(reason);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = screen_ended {
+                screen = None;
+                transport.write_message(&protocol::screen_end_event(&reason))?;
             }
             let command_result = if completed_response.is_none() {
                 pending_command.as_ref().map(|command| command.receiver.try_recv())
@@ -694,8 +738,8 @@ impl<'a> Session<'a> {
             let message = if let Some(message) = message {
                 message
             } else {
-                let incoming = if sound.is_some() {
-                    // Wake often enough to forward each 20 ms chunk promptly.
+                let incoming = if sound.is_some() || screen.is_some() {
+                    // Wake often enough to forward each 20 ms chunk or video frame promptly.
                     transport.next_message_timeout(AUDIO_POLL)?
                 } else if pending_command.is_some() {
                     transport.next_message_timeout(Duration::from_millis(50))?
@@ -863,6 +907,41 @@ impl<'a> Session<'a> {
                     transport.write_message(&Response::success(request.id.clone(), Value::object(vec![("stopped", Value::Bool(stopped))])).to_value())?;
                     continue;
                 }
+                ClientMessage::ScreenStart { options } => {
+                    screen = None; // a second start replaces the first; the old encoder stops first
+                    let response = match (self.start_screen)(*options) {
+                        Ok((session, info)) => {
+                            screen = Some((session, Instant::now()));
+                            Response::success(
+                                request.id.clone(),
+                                Value::object(vec![
+                                    ("width", Value::Number(f64::from(info.width))),
+                                    ("height", Value::Number(f64::from(info.height))),
+                                    ("codec", Value::string(info.codec)),
+                                ]),
+                            )
+                        }
+                        Err(error) => Response::failure(request.id.clone(), code::UNSUPPORTED, error.message),
+                    };
+                    transport.write_message(&response.to_value())?;
+                    continue;
+                }
+                ClientMessage::ScreenStop => {
+                    screen = None;
+                    transport.write_message(&Response::success(request.id.clone(), Value::object(vec![])).to_value())?;
+                    continue;
+                }
+                ClientMessage::ScreenInput { events } => {
+                    let response = match screen.as_mut() {
+                        None => Response::failure(request.id.clone(), code::UNSUPPORTED, "no screen capture is running; send screen.start first"),
+                        Some((session, _)) => match session.input(events) {
+                            Ok(()) => Response::success(request.id.clone(), Value::object(vec![])),
+                            Err(error) => Response::failure(request.id.clone(), code::IO_ERROR, error.message),
+                        },
+                    };
+                    transport.write_message(&response.to_value())?;
+                    continue;
+                }
                 _ => {}
             }
             let response = self.handle(request.id.clone(), &message);
@@ -920,6 +999,9 @@ impl<'a> Session<'a> {
             // Sound streams over the registered outbound connection only (handled there).
             ClientMessage::AudioStart | ClientMessage::AudioStop => {
                 Response::failure(id, code::UNSUPPORTED, "sound streams only over the outbound connection to RemoteHub")
+            }
+            ClientMessage::ScreenStart { .. } | ClientMessage::ScreenStop | ClientMessage::ScreenInput { .. } => {
+                Response::failure(id, code::UNSUPPORTED, "desktop streams only over the outbound connection to RemoteHub")
             }
             ClientMessage::Shutdown => unreachable!("handled by serve"),
         }
@@ -1360,6 +1442,165 @@ mod tests {
         assert!(from_agent.try_iter().all(|v| v.get("event").and_then(Value::as_str) != Some("audio")), "no sound after audio.stop");
         to_agent.send(Incoming::Eof).unwrap();
         assert!(matches!(server.join().unwrap(), Outcome::Disconnected));
+    }
+
+    // Desktop stream tests use a fake backend that records what it was asked to do.
+    static SCREEN_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SCREEN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn screen_log_take() -> Vec<String> {
+        std::mem::take(&mut *SCREEN_LOG.lock().unwrap())
+    }
+
+    struct FakeScreen {
+        frames: VecDeque<desktop::ScreenEvent>,
+    }
+
+    impl desktop::ScreenCapture for FakeScreen {
+        fn try_next(&mut self) -> Option<desktop::ScreenEvent> {
+            self.frames.pop_front()
+        }
+    }
+
+    struct FakeInput;
+
+    impl desktop::InputInjector for FakeInput {
+        fn apply(&mut self, events: &[desktop::InputEvent]) -> Result<(), desktop::DesktopError> {
+            SCREEN_LOG.lock().unwrap().push(format!("apply:{}", events.len()));
+            Ok(())
+        }
+
+        fn release_all(&mut self) {
+            SCREEN_LOG.lock().unwrap().push("release".to_string());
+        }
+    }
+
+    fn fake_screen(options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+        SCREEN_LOG.lock().unwrap().push(format!("start:{}:{}", options.max_width, options.max_fps));
+        let key = desktop::AccessUnit { key: true, data: vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x65, 0x88] };
+        let delta = desktop::AccessUnit { key: false, data: vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41, 0x9A] };
+        let screen = FakeScreen {
+            frames: VecDeque::from(vec![desktop::ScreenEvent::Frame(key), desktop::ScreenEvent::Frame(delta)]),
+        };
+        let info = desktop::ScreenInfo { width: 800, height: 600, codec: "avc1.42C01F".to_string() };
+        Ok((desktop::Session::new(Box::new(screen), Box::new(FakeInput)), info))
+    }
+
+    fn fake_failing_screen(_options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+        Err(desktop::DesktopError::new("no graphical session for this user"))
+    }
+
+    fn serve_scripted_screen(start_screen: fn(desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>) -> (Sender<Incoming>, Receiver<Value>, JoinHandle<Outcome>) {
+        let (incoming_sender, incoming_receiver) = mpsc::channel();
+        let (outgoing_sender, outgoing_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let settings = Config::inbound(Mode::Persistent);
+            let mut transport = ScriptedOutboundConnection {
+                incoming: incoming_receiver,
+                outgoing: outgoing_sender,
+                timeout_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let mut session = Session::new(&settings, Capabilities::for_agent(Mode::Persistent, config::AGENT_VERSION));
+            session.start_screen = start_screen;
+            session.serve_outbound_with_observer(&mut transport, execute_outbound_command, || {}).unwrap()
+        });
+        (incoming_sender, outgoing_receiver, server)
+    }
+
+    #[test]
+    fn outbound_screen_streams_frames_takes_input_and_releases_on_stop() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        screen_log_take();
+        let (to_agent, from_agent, server) = serve_scripted_screen(fake_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start","params":{"maxWidth":1280,"maxFps":15}}"#);
+        let started = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        assert_eq!(started.get("ok"), Some(&Value::Bool(true)));
+        let result = started.get("result").unwrap();
+        assert_eq!(result.get("width").and_then(Value::as_i64), Some(800));
+        assert_eq!(result.get("height").and_then(Value::as_i64), Some(600));
+        assert_eq!(result.get("codec").and_then(Value::as_str), Some("avc1.42C01F"));
+
+        let first = next_matching(&from_agent, |v| v.get("event").and_then(Value::as_str) == Some("screenFrame"));
+        assert_eq!(first.get("key"), Some(&Value::Bool(true)));
+        assert!(first.get("ts").and_then(Value::as_i64).is_some(), "frames carry a timestamp");
+        let second = next_matching(&from_agent, |v| v.get("event").and_then(Value::as_str) == Some("screenFrame"));
+        assert_eq!(second.get("key"), Some(&Value::Bool(false)));
+        assert!(first.get("data").and_then(Value::as_str).unwrap().starts_with("AAAAAQnw"), "base64 of the access unit");
+
+        send_scripted_request(&to_agent, r#"{"id":"i1","op":"screen.input","params":{"events":[{"k":"key","code":"KeyA","down":true},{"k":"move","x":0.5,"y":0.25}]}}"#);
+        let input = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("i1"));
+        assert_eq!(input.get("ok"), Some(&Value::Bool(true)));
+
+        send_scripted_request(&to_agent, r#"{"id":"x1","op":"screen.stop"}"#);
+        let stopped = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("x1"));
+        assert_eq!(stopped.get("result"), Some(&Value::object(vec![])), "screen.stop answers with an empty result");
+        send_scripted_request(&to_agent, r#"{"op":"shutdown","id":"bye"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("bye"));
+        server.join().unwrap();
+
+        let log = screen_log_take();
+        assert_eq!(log, ["start:1280:15", "apply:2", "release"], "the stop released the session's input");
+    }
+
+    #[test]
+    fn screen_input_needs_a_running_stream_and_a_stream_reports_its_own_end() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        screen_log_take();
+        let (to_agent, from_agent, server) = serve_scripted_screen(fake_failing_screen);
+        send_scripted_request(&to_agent, r#"{"id":"i0","op":"screen.input","params":{"events":[]}}"#);
+        let refused = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("i0"));
+        assert_eq!(refused.get("ok"), Some(&Value::Bool(false)));
+        assert_eq!(refused.get("error").and_then(|e| e.get("code")).and_then(Value::as_str), Some("unsupported"));
+
+        send_scripted_request(&to_agent, r#"{"id":"s0","op":"screen.start"}"#);
+        let failed = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s0"));
+        let error = failed.get("error").unwrap();
+        assert_eq!(error.get("code").and_then(Value::as_str), Some("unsupported"));
+        assert_eq!(error.get("message").and_then(Value::as_str), Some("no graphical session for this user"));
+
+        send_scripted_request(&to_agent, r#"{"id":"bad","op":"screen.input","params":{"events":[{"k":"key","code":"Mystery","down":true}]}}"#);
+        let bad = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("bad"));
+        assert_eq!(bad.get("error").and_then(|e| e.get("code")).and_then(Value::as_str), Some("invalid_params"), "validation runs before any backend");
+        send_scripted_request(&to_agent, r#"{"op":"shutdown","id":"bye"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("bye"));
+        server.join().unwrap();
+        assert!(screen_log_take().is_empty(), "nothing started, nothing applied");
+    }
+
+    #[test]
+    fn a_screen_that_ends_on_its_own_says_so_and_releases_its_input() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        screen_log_take();
+        fn ending_screen(_options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+            let screen = FakeScreen { frames: VecDeque::from(vec![desktop::ScreenEvent::End("ffmpeg stopped".to_string())]) };
+            let info = desktop::ScreenInfo { width: 320, height: 240, codec: "avc1.42C00A".to_string() };
+            Ok((desktop::Session::new(Box::new(screen), Box::new(FakeInput)), info))
+        }
+        let (to_agent, from_agent, server) = serve_scripted_screen(ending_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        let end = next_matching(&from_agent, |v| v.get("event").and_then(Value::as_str) == Some("screenEnd"));
+        assert_eq!(end.get("reason").and_then(Value::as_str), Some("ffmpeg stopped"));
+        send_scripted_request(&to_agent, r#"{"id":"i1","op":"screen.input","params":{"events":[]}}"#);
+        let after = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("i1"));
+        assert_eq!(after.get("ok"), Some(&Value::Bool(false)), "input is refused once the stream has ended");
+        send_scripted_request(&to_agent, r#"{"op":"shutdown","id":"bye"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("bye"));
+        server.join().unwrap();
+        assert_eq!(screen_log_take(), ["release"], "the ended session released its input");
+    }
+
+    #[test]
+    fn a_lost_connection_releases_a_running_stream() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        screen_log_take();
+        let (to_agent, from_agent, server) = serve_scripted_screen(fake_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        drop(to_agent); // the peer goes away without a stop
+        server.join().unwrap();
+        let log = screen_log_take();
+        assert_eq!(log.last().map(String::as_str), Some("release"), "held input is released on disconnect: {log:?}");
     }
 
     #[cfg(unix)]

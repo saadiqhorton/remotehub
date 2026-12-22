@@ -22,6 +22,8 @@ use std::fmt;
 
 use crate::capabilities::Capabilities;
 use crate::config::{Mode, AGENT_NAME, AGENT_VERSION};
+use crate::desktop::{InputEvent, ScreenOptions, MAX_INPUT_EVENTS};
+use crate::desktop::h264::AccessUnit;
 use crate::json::Value;
 
 /// Breaking-change counter for the control protocol.
@@ -51,6 +53,13 @@ pub mod op {
     pub const AUDIO_STOP: &str = "audio.stop";
     /// Capability marker in `hello.operations`: this agent can capture sound here.
     pub const AUDIO_CAPTURE: &str = "audio.capture";
+    /// Start the desktop screen stream (`screenFrame` events); outbound connection only.
+    pub const SCREEN_START: &str = "screen.start";
+    pub const SCREEN_STOP: &str = "screen.stop";
+    /// Keyboard and pointer input for the running screen stream.
+    pub const SCREEN_INPUT: &str = "screen.input";
+    /// Capability marker in `hello.operations`: this agent can stream the desktop here.
+    pub const SCREEN_CAPTURE: &str = "screen.capture";
 
     /// Reserved for native desktop signaling (SAA-307 and later). They parse, but
     /// the agent answers `reserved` until a desktop backend exists.
@@ -66,6 +75,10 @@ pub mod event {
     pub const AUDIO: &str = "audio";
     /// `{"event":"audioEnd","reason":"..."}`: capture stopped on its own.
     pub const AUDIO_END: &str = "audioEnd";
+    /// `{"event":"screenFrame","data":"<base64 Annex-B access unit>","key":bool,"ts":ms}`.
+    pub const SCREEN_FRAME: &str = "screenFrame";
+    /// `{"event":"screenEnd","reason":"..."}`: the screen stream stopped on its own.
+    pub const SCREEN_END: &str = "screenEnd";
 }
 
 /// Stable machine-readable error codes on the wire.
@@ -221,6 +234,8 @@ impl Hello {
         if self.capabilities.commands.exec { operations.push(op::EXEC_RUN); }
         // Sound streams only over the registered outbound connection (the one with a host id).
         if crate::audio::SUPPORTED && self.host_id.is_some() { operations.push(op::AUDIO_CAPTURE); }
+        // Desktop streaming, likewise: only when this connection can serve it right now.
+        if self.capabilities.desktop.native_stream && self.host_id.is_some() { operations.push(op::SCREEN_CAPTURE); }
         let mut entries = vec![
             ("event", Value::string("hello")),
             ("protocol", Value::Number(self.protocol as f64)),
@@ -285,6 +300,101 @@ pub enum ClientMessage {
     /// Start streaming the computer's sound output (outbound connection only).
     AudioStart,
     AudioStop,
+    /// Start the desktop screen stream (outbound connection only).
+    ScreenStart { options: ScreenOptions },
+    ScreenStop,
+    /// Input for the running screen stream; every event is validated before any runs.
+    ScreenInput { events: Vec<InputEvent> },
+}
+
+/// `screen.start` parameters: `maxWidth` (320 to 3840, default 1920) and `maxFps` (1 to 60,
+/// default 30). Anything else is refused rather than clamped.
+fn screen_options(params: &Value) -> Result<ScreenOptions, ProtocolError> {
+    let defaults = ScreenOptions::default();
+    let bounded = |key: &str, default: u32, min: i64, max: i64| -> Result<u32, ProtocolError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value
+                .as_i64()
+                .filter(|number| (min..=max).contains(number))
+                .map(|number| number as u32)
+                .ok_or_else(|| {
+                    ProtocolError::with_code(code::INVALID_PARAMS, format!("params.{key} must be an integer from {min} to {max}"))
+                }),
+        }
+    };
+    Ok(ScreenOptions {
+        max_width: bounded("maxWidth", defaults.max_width, 320, 3840)?,
+        max_fps: bounded("maxFps", defaults.max_fps, 1, 60)?,
+    })
+}
+
+/// `screen.input` parameters: `events`, an array of at most 64 validated events.
+fn input_events(params: &Value) -> Result<Vec<InputEvent>, ProtocolError> {
+    let invalid = |message: &str| ProtocolError::with_code(code::INVALID_PARAMS, message.to_string());
+    let items = params
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("params.events must be an array"))?;
+    if items.len() > MAX_INPUT_EVENTS {
+        return Err(invalid("params.events may contain at most 64 entries"));
+    }
+    items.iter().map(input_event).collect()
+}
+
+/// Most notches one wheel event may carry in either direction.
+const MAX_WHEEL_NOTCHES: i64 = 64;
+
+/// One input event, checked against the contract in `docs/native-stream.md`.
+fn input_event(value: &Value) -> Result<InputEvent, ProtocolError> {
+    let invalid = |message: String| ProtocolError::with_code(code::INVALID_PARAMS, message);
+    let kind = value
+        .get("k")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("each input event needs a string \"k\"".to_string()))?;
+    let flag = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid(format!("input event \"{kind}\" needs a boolean \"{key}\"")))
+    };
+    let fraction = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| (0.0..=1.0).contains(number))
+            .ok_or_else(|| invalid(format!("input event \"move\" needs \"{key}\" between 0 and 1")))
+    };
+    let notches = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_i64)
+            .filter(|number| number.abs() <= MAX_WHEEL_NOTCHES)
+            .ok_or_else(|| invalid(format!("input event \"wheel\" needs an integer \"{key}\" from -64 to 64")))
+    };
+    Ok(match kind {
+        "move" => InputEvent::Move { x: fraction("x")?, y: fraction("y")? },
+        "button" => {
+            let button = value
+                .get("button")
+                .and_then(Value::as_i64)
+                .filter(|button| (0..=2).contains(button))
+                .ok_or_else(|| invalid("input event \"button\" needs \"button\" 0, 1 or 2".to_string()))?;
+            InputEvent::Button { button: button as u8, down: flag("down")? }
+        }
+        "wheel" => InputEvent::Wheel { dx: notches("dx")?, dy: notches("dy")? },
+        "key" => {
+            let code = value
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty() && code.len() <= 32)
+                .filter(|code| crate::desktop::keys::keysym_for_code(code).is_some())
+                .ok_or_else(|| invalid("input event \"key\" needs a known DOM \"code\" (for example \"KeyA\" or \"ArrowLeft\")".to_string()))?;
+            InputEvent::Key { code: code.to_string(), down: flag("down")? }
+        }
+        "releaseAll" => InputEvent::ReleaseAll,
+        other => return Err(invalid(format!("unknown input event \"{other}\""))),
+    })
 }
 
 fn string_param(params: &Value, key: &str) -> Result<String, ProtocolError> {
@@ -345,6 +455,9 @@ impl ClientMessage {
             op::HEARTBEAT => ClientMessage::Heartbeat,
             op::AUDIO_START => ClientMessage::AudioStart,
             op::AUDIO_STOP => ClientMessage::AudioStop,
+            op::SCREEN_START => ClientMessage::ScreenStart { options: screen_options(params)? },
+            op::SCREEN_STOP => ClientMessage::ScreenStop,
+            op::SCREEN_INPUT => ClientMessage::ScreenInput { events: input_events(params)? },
             op::INFO => ClientMessage::Info,
             op::CAPABILITIES => ClientMessage::Capabilities,
             op::FS_LIST => ClientMessage::ListDirectory {
@@ -442,6 +555,18 @@ impl ClientMessage {
             ClientMessage::Heartbeat => (op::HEARTBEAT.to_string(), Value::Null),
             ClientMessage::AudioStart => (op::AUDIO_START.to_string(), Value::Null),
             ClientMessage::AudioStop => (op::AUDIO_STOP.to_string(), Value::Null),
+            ClientMessage::ScreenStart { options } => (
+                op::SCREEN_START.to_string(),
+                Value::object(vec![
+                    ("maxWidth", Value::Number(f64::from(options.max_width))),
+                    ("maxFps", Value::Number(f64::from(options.max_fps))),
+                ]),
+            ),
+            ClientMessage::ScreenStop => (op::SCREEN_STOP.to_string(), Value::Null),
+            ClientMessage::ScreenInput { events } => (
+                op::SCREEN_INPUT.to_string(),
+                Value::object(vec![("events", Value::Array(events.iter().map(input_event_value).collect()))]),
+            ),
             ClientMessage::Info => (op::INFO.to_string(), Value::Null),
             ClientMessage::Capabilities => (op::CAPABILITIES.to_string(), Value::Null),
             ClientMessage::ListDirectory { path, cursor, limit } => {
@@ -493,6 +618,44 @@ pub fn audio_event(pcm: &[u8]) -> Value {
 /// Capture stopped without being asked to (the recorder exited).
 pub fn audio_end_event(reason: &str) -> Value {
     Value::object(vec![("event", Value::string(event::AUDIO_END)), ("reason", Value::string(reason))])
+}
+
+/// One encoded picture for the desktop viewer. `ts` is milliseconds since the stream started.
+pub fn screen_frame_event(unit: &AccessUnit, ts: u64) -> Value {
+    Value::object(vec![
+        ("event", Value::string(event::SCREEN_FRAME)),
+        ("data", Value::string(crate::audio::base64(&unit.data))),
+        ("key", Value::Bool(unit.key)),
+        ("ts", Value::Number(ts as f64)),
+    ])
+}
+
+/// The screen stream stopped without being asked to.
+pub fn screen_end_event(reason: &str) -> Value {
+    Value::object(vec![("event", Value::string(event::SCREEN_END)), ("reason", Value::string(reason))])
+}
+
+/// The wire form of one input event (the inverse of `input_event`).
+pub fn input_event_value(event: &InputEvent) -> Value {
+    match event {
+        InputEvent::Move { x, y } => Value::object(vec![("k", Value::string("move")), ("x", Value::Number(*x)), ("y", Value::Number(*y))]),
+        InputEvent::Button { button, down } => Value::object(vec![
+            ("k", Value::string("button")),
+            ("button", Value::Number(f64::from(*button))),
+            ("down", Value::Bool(*down)),
+        ]),
+        InputEvent::Wheel { dx, dy } => Value::object(vec![
+            ("k", Value::string("wheel")),
+            ("dx", Value::Number(*dx as f64)),
+            ("dy", Value::Number(*dy as f64)),
+        ]),
+        InputEvent::Key { code, down } => Value::object(vec![
+            ("k", Value::string("key")),
+            ("code", Value::string(code.clone())),
+            ("down", Value::Bool(*down)),
+        ]),
+        InputEvent::ReleaseAll => Value::object(vec![("k", Value::string("releaseAll"))]),
+    }
 }
 
 pub fn authenticated(mode: Mode) -> Value {
@@ -651,6 +814,82 @@ mod tests {
             error.to_string(),
             "params.content exceeds 1 MiB in UTF-8 bytes"
         );
+    }
+
+    #[test]
+    fn screen_requests_round_trip_and_validate_every_field() {
+        let messages = vec![
+            ClientMessage::ScreenStart { options: ScreenOptions { max_width: 1280, max_fps: 15 } },
+            ClientMessage::ScreenStop,
+            ClientMessage::ScreenInput {
+                events: vec![
+                    InputEvent::Move { x: 0.25, y: 1.0 },
+                    InputEvent::Button { button: 2, down: true },
+                    InputEvent::Wheel { dx: -3, dy: 4 },
+                    InputEvent::Key { code: "ShiftLeft".into(), down: false },
+                    InputEvent::ReleaseAll,
+                ],
+            },
+        ];
+        for message in messages {
+            let line = message.to_request(Value::Number(3.0)).to_value().encode();
+            assert_eq!(parse(&line).unwrap(), message, "round trip of {line}");
+        }
+        // Defaults when the start has no parameters.
+        assert_eq!(
+            parse(r#"{"id":1,"op":"screen.start"}"#).unwrap(),
+            ClientMessage::ScreenStart { options: ScreenOptions::default() }
+        );
+        for bad in [
+            r#"{"op":"screen.start","params":{"maxWidth":100}}"#,
+            r#"{"op":"screen.start","params":{"maxFps":0}}"#,
+            r#"{"op":"screen.start","params":{"maxFps":61}}"#,
+            r#"{"op":"screen.input","params":{}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"move","x":1.5,"y":0}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"button","button":3,"down":true}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"wheel","dx":0,"dy":65}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"key","code":"","down":true}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"key","code":"Mystery","down":true}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"key","code":"KeyA"}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"type","text":"x"}]}}"#,
+            r#"{"op":"screen.input","params":{"events":[{"k":"move"}]}}"#,
+        ] {
+            let error = parse(bad).expect_err(bad);
+            assert_eq!(error.code(), code::INVALID_PARAMS, "{bad}");
+        }
+        let too_many = format!(
+            r#"{{"op":"screen.input","params":{{"events":[{}]}}}}"#,
+            vec![r#"{"k":"releaseAll"}"#; MAX_INPUT_EVENTS + 1].join(",")
+        );
+        assert_eq!(parse(&too_many).unwrap_err().code(), code::INVALID_PARAMS, "at most 64 events");
+    }
+
+    #[test]
+    fn screen_events_match_the_contract_shape() {
+        let unit = AccessUnit { key: true, data: vec![0, 0, 0, 1, 9] };
+        let frame = screen_frame_event(&unit, 1234).encode();
+        assert_eq!(frame, r#"{"data":"AAAAAQk=","event":"screenFrame","key":true,"ts":1234}"#);
+        assert_eq!(screen_end_event("gone").encode(), r#"{"event":"screenEnd","reason":"gone"}"#);
+    }
+
+    #[test]
+    fn hello_advertises_screen_capture_only_when_the_stream_is_available_on_the_outbound_connection() {
+        let available = Capabilities::for_agent(Mode::Persistent, "0.1.0").with_native_stream(true);
+        let registered = Hello::current(Mode::Persistent, available.clone()).with_registration("host-1", "t").to_value();
+        let operations = |value: &Value| -> Vec<String> {
+            value.get("operations").and_then(Value::as_array).unwrap().iter().filter_map(|op| op.as_str().map(str::to_string)).collect()
+        };
+        assert!(operations(&registered).contains(&op::SCREEN_CAPTURE.to_string()));
+        assert_eq!(
+            registered.get("capabilities").and_then(|c| c.get("desktop")).and_then(|d| d.get("nativeStream")),
+            Some(&Value::Bool(true))
+        );
+        let local = Hello::current(Mode::Persistent, available).to_value();
+        assert!(!operations(&local).contains(&op::SCREEN_CAPTURE.to_string()), "the local listener does not stream");
+        let unavailable = Hello::current(Mode::Persistent, Capabilities::for_agent(Mode::Persistent, "0.1.0"))
+            .with_registration("host-1", "t")
+            .to_value();
+        assert!(!operations(&unavailable).contains(&op::SCREEN_CAPTURE.to_string()), "no stream, no advertisement");
     }
 
     #[test]

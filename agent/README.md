@@ -3,8 +3,8 @@
 Cross-platform Rust agent for RemoteHub. It is the optional companion to the Node
 server: a small binary that can run as a **persistent** service on a host, or as a
 **temporary** helper uploaded for a single session. One codebase, one control
-protocol, two execution modes. Native desktop streaming is explicitly out of scope
-for this milestone.
+protocol, two execution modes. Desktop streaming (SAA-315) is built for Linux X11 only;
+see [Desktop stream](#desktop-stream-saa-315).
 
 This crate is the foundation for the milestone tracked by SAA-280:
 
@@ -14,6 +14,7 @@ This crate is the foundation for the milestone tracked by SAA-280:
 | SAA-297 | Native filesystem watcher (`files.watch`) and true live file events |
 | SAA-299 | Temporary helper deployment over SSH/SFTP |
 | SAA-307 | Windows screen-capture prototype |
+| SAA-315 | Linux X11 desktop stream and input (`screen.*`) |
 
 ## Modes
 
@@ -163,6 +164,9 @@ operation passes one executable and argv, and anything else is rejected with `un
 | `shutdown` | — | Acknowledges, then stops the agent (any mode) |
 | `audio.start` | — | `{"mimetype":"audio/L16;rate=48000,channels=2"}`, then `audio` events; outbound connection only, advertised as `audio.capture` on Linux, macOS, and Windows; `unsupported` with the reason if no sound session runs |
 | `audio.stop` | — | `{"stopped":true\|false}`; the recorder is stopped. Disconnecting stops it too |
+| `screen.start` | optional `{"maxWidth": 320..3840 (default 1920), "maxFps": 1..60 (default 30)}` | `{"width":W,"height":H,"codec":"avc1.…"}`, then `screenFrame` events; outbound connection only. `unsupported` with the reason when there is no graphical session or no ffmpeg. A second start replaces the first |
+| `screen.stop` | — | `{}`; the encoder stops and any held keys or buttons are released. Disconnecting does the same |
+| `screen.input` | `{"events":[…]}`, at most 64 | `{}`. Each event is checked before any runs (see [Desktop stream](#desktop-stream-saa-315)); `unsupported` when no stream runs |
 | `desktopOffer`, `desktopAnswer`, `desktopIceCandidate`, `desktopClose` | — | Reserved: always `reserved` for now |
 
 Unsolicited events carry `"event"` instead of `"id"`: `hello` on connect, and
@@ -177,6 +181,9 @@ watched directory went away and the watch ended). Paths are absolute. A rename
 whose other half is outside the watched directory is reported as `delete` or
 `create`; repeated `modify` events for one path within 50 ms are coalesced. All
 watches end when the connection closes.
+
+Desktop frames (`screen.start`) stream one `screenFrame` per H.264 access unit (Annex-B, base64),
+and `screenEnd` if the capture stops on its own. See [Desktop stream](#desktop-stream-saa-315).
 
 Desktop sound (`audio.start`) streams `audio` events, each 20 ms of raw signed
 16-bit little-endian stereo at 48 kHz, base64, and one `audioEnd` if the recorder
@@ -205,6 +212,68 @@ The `capabilities` object mirrors `server/capabilities.js` exactly. The agent on
 vouches for the surfaces it provides — it reports `terminal.ssh` and `files.sftp` as
 false because those are SSH-transport features — so discovery (SAA-300) must merge
 this report into the host record rather than replace it.
+
+## Desktop stream (SAA-315)
+
+The outbound agent can stream the signed-in user's Linux X11 desktop and take keyboard and
+pointer input, following `docs/native-stream.md`. Other platforms build with a stub that reports
+the stream as not built yet, so they never advertise it.
+
+**Requirements (Linux):**
+
+- An X11 session. The agent finds the display itself, so it works as the per-user service: it
+  uses `DISPLAY` and `XAUTHORITY` if set, then X servers visible in `/proc` (with the `-auth`
+  cookie their command line names), then sockets in `/tmp/.X11-unix`.
+- `ffmpeg` on the service's PATH, built with `libx264` and `x11grab` (`ffmpeg -encoders` lists
+  libx264 and `-devices` lists x11grab). Debian and Ubuntu: `sudo apt install ffmpeg`.
+- The XTEST extension on the X server (enabled by default on Xorg and Xvfb).
+- A Wayland session is not supported yet. On GNOME or KDE Wayland the only X display is Xwayland,
+  which shows X applications but not the desktop, so the agent says so and does not offer the
+  stream. A Wayland backend would be a second implementation in `desktop/linux`.
+
+**Checked on:** Debian 12 (bookworm) in a container, with ffmpeg 5.1.9 (libx264, x11grab),
+Xvfb 21 and Xephyr 21 (`-resizeable`), and x11rb 0.13. Not checked on a real graphical login
+(GDM or a desktop session started by a display manager), nor on Ubuntu.
+
+**Behavior:**
+
+- Capture: `ffmpeg -f x11grab` into `libx264` (Baseline, `ultrafast`, `zerolatency`, no B-frames,
+  access unit delimiters, SPS and PPS before every key frame, a key frame at least every two seconds).
+  The first key frame gives the codec string the browser decodes with.
+- Resolution: the stream keeps the size it started with. If the screen changes size, the grab
+  restarts at the new size and is scaled to the stream size, so the picture stretches when the
+  aspect ratio changes. The contract has no event for a new stream size.
+- Queue: at most about one second of frames waits for the connection. When it is full, or a
+  frame is larger than 700 KiB, everything up to the next key frame is dropped.
+- Input: each `screen.input` batch is validated and resolved in full before any event is sent.
+  Keys are looked up by keysym in the server's own keymap (the key's unshifted US-layout
+  character), so letters and digits type correctly on any layout whose characters the server
+  has. Shift, AltGr and Caps Lock come from the events the browser sends. Unknown codes are
+  refused. Wheel notches are limited to ±64 per event. Held keys and buttons are released on stop
+  and on disconnect; ffmpeg is killed at the same time.
+- Errors are plain words, for example "no graphical session for this user", "ffmpeg is not
+  installed on this computer", or "this session runs Wayland …". The hello advertises
+  `screen.capture` and `desktop.nativeStream` only when the host can serve the stream right now.
+  The probe runs on each outbound connect.
+
+**Tests:**
+
+```sh
+cd agent
+cargo test --all                         # unit and lifecycle tests, no display needed
+# End to end, against a live X display (opt-in):
+REMOTEHUB_REAL_DESKTOP=1 REMOTEHUB_DESKTOP_DISPLAY=:99 REMOTEHUB_DESKTOP_AUTH=/tmp/x/xauth \
+  cargo test --test desktop_stream the_agent_streams -- --test-threads=1
+REMOTEHUB_REAL_DESKTOP=1 REMOTEHUB_DESKTOP_DISPLAY=:51 REMOTEHUB_DESKTOP_HOST_DISPLAY=:97 \
+  cargo test --test desktop_stream screen_stop -- --test-threads=1
+REMOTEHUB_REAL_DESKTOP=1 REMOTEHUB_DESKTOP_DISPLAY=:51 REMOTEHUB_DESKTOP_HOST_DISPLAY=:97 \
+  cargo test --test desktop_stream a_resized -- --test-threads=1
+```
+
+The end-to-end run starts the real agent binary against a local WebSocket server, decodes the
+received H.264 with ffprobe and ffmpeg, samples pixels where a known white window must be (and is not outside it), and
+reads the events an `xev` window logs (keys, a click, a shifted key, and a key held across
+the disconnect). The resize check needs `Xephyr -resizeable` on a host display and `xdotool`.
 
 ## Idle resource usage
 
@@ -248,6 +317,12 @@ agent/
         ├── capabilities.rs        # versioned host capability model (SAA-285)
         ├── files.rs               # listing + root confinement for the Files surface
         ├── system.rs              # OS / arch / hostname / CPU info
+        ├── desktop/               # screen stream + input behind one interface (SAA-315)
+        │   ├── mod.rs             # ScreenCapture / InputInjector, Session, probe, start
+        │   ├── h264.rs            # access-unit splitter, codec string, bounded frame queue
+        │   ├── keys.rs            # DOM KeyboardEvent.code -> X keysym
+        │   ├── stub.rs            # macOS and Windows: reports "not built yet"
+        │   └── linux/             # X11: display discovery, ffmpeg grab, XTEST input
         ├── lifecycle.rs           # startup, request loop, shutdown, both modes
         ├── install.rs             # per-user service install, uninstall, status (SAA-317)
         ├── websocket.rs           # outbound ws:// and wss:// client (SAA-296)
