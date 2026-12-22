@@ -120,3 +120,41 @@ test('VNC unchanged: up-front password still sent', () => {
   s.connect();
   assert.equal(factory.last().options.password, 'vnc-pw');
 });
+
+// SAA-340: real Windows with NLA answers a wrong password with guacd status 769.
+function refuse(status, { answer = true, host = RDP_HOST } = {}) {
+  const { s, factory } = make({ host });
+  s.connect();
+  const t = factory.last();
+  t.receive('ready', '$id');
+  if (answer) {
+    t.receive('required', 'password');
+    s.argvInputs.get('password').value = 'wrong';
+    s.submitCredentials();
+  }
+  t.receive('error', 'Authentication failure (invalid credentials?)', String(status));
+  t.end(1011, `Desktop connection failed (status ${status}).`);
+  return { s, factory };
+}
+
+test('RDP: a refused password says so in plain words and is not retried', () => {
+  const { s, factory } = refuse(769);
+  assert.equal(s.state, 'failed');
+  assert.equal(s.reason, 'sign-in-refused');
+  assert.match(s.message, /didn’t accept that sign-in/);
+  assert.doesNotMatch(s.message, /769|credential|authentication|NLA/i);
+  assert.equal(factory.made.length, 1, 'a second try could lock the Windows account');
+  assert.equal(s.hasHeldPassword, false, 'the refused password is forgotten');
+});
+
+test('RDP: a refused account (771) says the account was not let in', () => {
+  const { s } = refuse(771);
+  assert.equal(s.reason, 'account-refused');
+  assert.match(s.message, /didn’t let that account in/);
+});
+
+test('RDP: 769 before any password was sent stays a general problem (security mismatch)', () => {
+  const { s } = refuse(769, { answer: false });
+  assert.equal(s.reason, 'remote-error');
+  assert.match(s.message, /ran into a problem/);
+});

@@ -1,0 +1,13 @@
+# SAA-340 manual check only (docs/saa-340/windows-check.md). Runs a second, separate
+# RemoteHub next to any existing one: its own project name, image tags and data volume.
+name: rh-saa340
+
+services:
+  remotehub:
+    image: rh-saa340/server:test
+  guacd:
+    image: rh-saa340/guacd:test
+
+volumes:
+  remotehub-data:
+    name: rh-saa340_remotehub-data

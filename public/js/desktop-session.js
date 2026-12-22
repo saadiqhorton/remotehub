@@ -46,6 +46,13 @@ export const CLOSE_STATES = Object.freeze({
   4502: ['disconnected', 'backend-lost', 'Desktop stopped unexpectedly in RemoteHub. Click Reconnect to try again.'],
   4503: ['unavailable', 'backend-down', 'Desktop isn’t available in RemoteHub right now. Try again in a minute.'],
 });
+// SAA-340: an RDP sign-in the computer turned down, by guacd status. Only used after this
+// connection sent a password, because guacd also reports 0x0301 for a security mismatch
+// that happens before any sign-in prompt.
+export const SIGN_IN_REFUSALS = Object.freeze({
+  0x0301: ['sign-in-refused', 'This computer didn’t accept that sign-in. Check the password, and the username saved for this computer, then click Reconnect to try again.'],
+  0x0303: ['account-refused', 'This computer didn’t let that account in. It may be locked, turned off, expired or not allowed to use remote desktop. Check the account on that computer.'],
+});
 // HTTP 403 (Origin) and 503 (session limit) refuse the upgrade itself; a browser sees only
 // an error and close 1006 with no open, so both land here.
 const REFUSED = ['unavailable', 'refused', 'RemoteHub couldn’t open this desktop. Close any desktop tabs you aren’t using, then click Reconnect.'];
@@ -549,9 +556,10 @@ export class DesktopSession {
     // keep the more specific public close classification in that case.
     if (code === 1007) this.remoteError = null;
     if (this.remoteError) {
-      const message = this.remoteError;
+      const refusal = this.isRdp && this.argvSent.has('password') ? SIGN_IN_REFUSALS[this.remoteErrorStatus] : undefined;
+      const [why, message] = refusal ?? ['remote-error', this.remoteError];
       this.remoteError = null;
-      return this.setState('failed', 'remote-error', message);
+      return this.setState('failed', why, message);
     }
     if (opened === false && !CLOSE_STATES[code]) return this.setState(...REFUSED);
     const known = CLOSE_STATES[code];

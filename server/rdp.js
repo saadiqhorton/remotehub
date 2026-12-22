@@ -7,7 +7,7 @@
 //   its SHA-256 fingerprint with the pin stored on the host. First connect stores the
 //   pin; a different certificate later fails closed (close 4409) until the owner resets
 //   the pin. The pin is also handed to guacd (`cert-fingerprints`) so FreeRDP refuses
-//   any other certificate on its own connection to the target.
+//   any other certificate it doesn't already trust on its own connection to the target.
 // - The RDP password is never stored and never put in `connect`: guacd asks for it with
 //   `required password` and the browser answers once with an `argv` stream.
 import net from 'node:net';
