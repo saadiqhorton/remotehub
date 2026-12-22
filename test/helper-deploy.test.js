@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  CWD_COMMAND, HELPER_DIR_PREFIX, SWEEP_KEEP_IN_USE_MS, createHelperTokens, createSweepKeepCache, deployHelper, helperBinaryName,
-  parsePlatform, shellQuote, sweepStaleHelpers,
+  CWD_COMMAND, HELPER_CHECKSUMS_FILE, HELPER_DIR_PREFIX, SWEEP_KEEP_IN_USE_MS, createHelperTokens, createSweepKeepCache, deployHelper, helperBinaryName,
+  parseChecksums, parsePlatform, shellQuote, sweepStaleHelpers,
 } from '../server/helper-deploy.js';
 
 test('parsePlatform maps uname output to supported helper builds only', () => {
@@ -550,5 +551,102 @@ test('remembered keeps are never shared between hosts, ports or SSH users, and n
     unscoped.conn.execs.length = 0;
     await sweepStaleHelpers({ conn: unscoped.conn, sftp: unscoped.sftp, keeps });
     assert.ok(unscoped.conn.execs.includes('ps -ww -A -o args='), `unscoped run ${run + 1} scans`);
+  }
+});
+
+// ---- SAA-335: a build is checked against SHA256SUMS before anything is sent --------
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const LINUX = 'remotehub-agent-linux-x86_64';
+
+async function helperDirFor({ served, sums } = {}) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rh-helper-builds-'));
+  await writeFile(path.join(dir, LINUX), served ?? Buffer.alloc(100_000, 7));
+  if (sums !== undefined) await writeFile(path.join(dir, HELPER_CHECKSUMS_FILE), sums);
+  return dir;
+}
+
+test('SHA256SUMS is read in sha256sum format, and anything else is refused', () => {
+  const a = 'a'.repeat(64);
+  const b = 'b'.repeat(64);
+  assert.deepEqual([...parseChecksums(`${a}  ${LINUX}\n${b} *remotehub-agent-macos-aarch64\n`)], [[LINUX, a], ['remotehub-agent-macos-aarch64', b]]);
+  assert.equal(parseChecksums(`${a}  x\n${a}  x\n`).size, 1, 'the same line twice is fine');
+  assert.throws(() => parseChecksums('not a checksum line\n'), /malformed/);
+  assert.throws(() => parseChecksums(`${a.toUpperCase()}  x\n`), /malformed/, 'lowercase hex only');
+  assert.throws(() => parseChecksums(`${a}  ../escape\n`), /malformed/, 'no path in a file name');
+  assert.throws(() => parseChecksums(`${a}  x\n${b}  x\n`), /conflicting/);
+});
+
+test('a build whose digest matches SHA256SUMS deploys, and the bytes sent are the bytes checked', async () => {
+  const bytes = Buffer.alloc(100_000, 9);
+  const helperDir = await helperDirFor({ served: bytes, sums: `${sha256(bytes)}  ${LINUX}\n` });
+  const host = scriptedHost();
+  const logs = [];
+  try {
+    const handle = await deployHelper({ conn: host.conn, sftp: host.sftp, helperDir, root: '/h', tokens: createHelperTokens(), log: (l) => logs.push(l) });
+    assert.deepEqual(host.files.get(`${handle.dir}/remotehub-agent`).data, bytes);
+    assert.ok(!logs.some((line) => /not confirmed|refused/.test(line)), 'a confirmed build is not reported as unconfirmed');
+    await handle.stop();
+  } finally {
+    await rm(helperDir, { recursive: true, force: true });
+  }
+});
+
+test('a tampered build is refused in plain words, and nothing at all is created on the computer', async () => {
+  const published = Buffer.alloc(100_000, 9);
+  const helperDir = await helperDirFor({ served: Buffer.alloc(100_000, 1), sums: `${sha256(published)}  ${LINUX}\n` });
+  const host = scriptedHost();
+  const logs = [];
+  try {
+    const error = await deployHelper({ conn: host.conn, sftp: host.sftp, helperDir, root: '/h', tokens: createHelperTokens(), log: (l) => logs.push(l) }).catch((e) => e);
+    assert.equal(error.code, 'build-mismatch');
+    assert.match(error.message, /isn’t the one that was published/);
+    assert.doesNotMatch(error.message, /checksum|digest|SHA|hash|helper/i, 'no jargon in the message');
+    assert.deepEqual(host.conn.execs, ['uname -sm'], 'the refusal comes before any folder work or sweep');
+    assert.equal(host.calls.length, 0, 'no mkdir or open on the computer');
+    assert.equal(host.files.size, 0);
+    assert.ok(logs.some((line) => /refused/.test(line)));
+  } finally {
+    await rm(helperDir, { recursive: true, force: true });
+  }
+});
+
+test('a missing SHA256SUMS still deploys, with a server-log warning that the build is not confirmed', async () => {
+  const helperDir = await helperDirFor();
+  const host = scriptedHost();
+  const logs = [];
+  try {
+    const handle = await deployHelper({ conn: host.conn, sftp: host.sftp, helperDir, root: '/h', tokens: createHelperTokens(), log: (l) => logs.push(l) });
+    assert.equal(host.files.get(`${handle.dir}/remotehub-agent`).data.length, 100_000);
+    assert.ok(logs.some((line) => /not confirmed: no SHA256SUMS/.test(line)));
+    await handle.stop();
+  } finally {
+    await rm(helperDir, { recursive: true, force: true });
+  }
+});
+
+test('a SHA256SUMS that does not list this build still deploys, with a warning', async () => {
+  const helperDir = await helperDirFor({ sums: `${'c'.repeat(64)}  remotehub-agent-macos-aarch64\n` });
+  const host = scriptedHost();
+  const logs = [];
+  try {
+    const handle = await deployHelper({ conn: host.conn, sftp: host.sftp, helperDir, root: '/h', tokens: createHelperTokens(), log: (l) => logs.push(l) });
+    assert.ok(logs.some((line) => /does not list it/.test(line)));
+    await handle.stop();
+  } finally {
+    await rm(helperDir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable SHA256SUMS refuses the build in plain words and sends nothing', async () => {
+  const helperDir = await helperDirFor({ sums: 'this is not a checksum list\n' });
+  const host = scriptedHost();
+  try {
+    const error = await deployHelper({ conn: host.conn, sftp: host.sftp, helperDir, root: '/h' }).catch((e) => e);
+    assert.equal(error.code, 'build-mismatch');
+    assert.match(error.message, /list of published files .* can’t be read/);
+    assert.equal(host.calls.length, 0);
+  } finally {
+    await rm(helperDir, { recursive: true, force: true });
   }
 });

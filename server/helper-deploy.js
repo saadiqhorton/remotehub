@@ -72,6 +72,80 @@ export function helperBinaryName({ os, arch }) {
   return `remotehub-agent-${os}-${arch}`;
 }
 
+// SAA-335: builds are checked against this file in HELPER_DIR before they are sent to a computer.
+// It uses the `sha256sum` format (`<64 hex>  <file name>`), which is what the release workflow
+// publishes and what `npm run build-agent` writes for self-built files.
+export const HELPER_CHECKSUMS_FILE = 'SHA256SUMS';
+const CHECKSUM_LINE = /^([0-9a-f]{64}) [ *]([^/\\\n]+)$/;
+
+/**
+ * Parse a SHA256SUMS file into Map(file name -> lowercase hex digest).
+ * Throws on any line that is not in that format, or on a name listed twice with different digests.
+ */
+export function parseChecksums(text) {
+  const sums = new Map();
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (line === '') continue;
+    const match = CHECKSUM_LINE.exec(line);
+    if (!match) throw new Error('malformed checksum line');
+    const [, digest, name] = match;
+    if (sums.has(name) && sums.get(name) !== digest) throw new Error('conflicting checksum lines');
+    sums.set(name, digest);
+  }
+  return sums;
+}
+
+const MISMATCH_MESSAGE = (name) => `RemoteHub didn’t send the agent file ${name} to this computer. The file on this RemoteHub server isn’t the one that was published, so it may be damaged or changed. Download the release again, or run npm run build-agent, then try again.`;
+const UNREADABLE_LIST_MESSAGE = (name) => `RemoteHub didn’t send the agent file ${name} to this computer. The list of published files on this RemoteHub server can’t be read. Download the release again, or run npm run build-agent, then try again.`;
+
+/**
+ * Read one helper build from HELPER_DIR and check it before anything is sent.
+ *
+ * Returns the bytes that were checked; the caller uploads exactly these bytes, so the file cannot
+ * change between the check and the upload. Outcomes:
+ *  - SHA256SUMS lists this build and the digest matches: returned, verified.
+ *  - SHA256SUMS lists this build and the digest differs: HelperError('build-mismatch'), nothing sent.
+ *  - SHA256SUMS exists but cannot be parsed or read: HelperError('build-mismatch'), nothing sent.
+ *  - SHA256SUMS is missing, or does not list this build: returned, with a warning in the server log.
+ *    That keeps builds made by hand with an older RemoteHub working; they are simply not confirmed.
+ */
+export async function readVerifiedHelperBuild(helperDir, name, log = () => {}) {
+  let data;
+  try {
+    data = await fsp.readFile(path.join(helperDir, name));
+  } catch {
+    throw new HelperError('no-binary', `This RemoteHub server has no ${name} helper build.`);
+  }
+  let text = null;
+  try {
+    text = await fsp.readFile(path.join(helperDir, HELPER_CHECKSUMS_FILE), 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw new HelperError('build-mismatch', UNREADABLE_LIST_MESSAGE(name));
+  }
+  if (text === null) {
+    log(`helper build ${name} is not confirmed: no ${HELPER_CHECKSUMS_FILE} in HELPER_DIR (run npm run build-agent, or publish one with the release)`);
+    return data;
+  }
+  let sums;
+  try {
+    sums = parseChecksums(text);
+  } catch {
+    throw new HelperError('build-mismatch', UNREADABLE_LIST_MESSAGE(name));
+  }
+  const expected = sums.get(name);
+  if (!expected) {
+    log(`helper build ${name} is not confirmed: ${HELPER_CHECKSUMS_FILE} does not list it`);
+    return data;
+  }
+  const actual = createHash('sha256').update(data).digest('hex');
+  if (actual !== expected) {
+    log(`helper build ${name} refused: its digest does not match ${HELPER_CHECKSUMS_FILE}`);
+    throw new HelperError('build-mismatch', MISMATCH_MESSAGE(name));
+  }
+  return data;
+}
+
 /** POSIX single-quote a shell word. */
 export function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -212,11 +286,6 @@ export const sftpCall = (sftp, method, ...args) => new Promise((resolve, reject)
   sftp[method](...args, (err, value) => (err ? reject(err) : resolve(value)));
 });
 const isMissing = (err) => err?.code === 2 || err?.code === 'ENOENT';
-
-export async function uploadFile(sftp, localPath, remotePath, mode) {
-  const data = await fsp.readFile(localPath);
-  await writeExclusive(sftp, remotePath, data, mode);
-}
 
 export async function writeExclusive(sftp, remotePath, data, mode) {
   // 'wx' = O_CREAT|O_EXCL: never follows or reuses something already at the path.
@@ -416,12 +485,8 @@ export async function deployHelper({ conn, sftp, helperDir, root, tokens = helpe
   if (!helperDir) throw new HelperError('disabled', 'Temporary connections are not set up on this RemoteHub server.');
   const platform = parsePlatform(await execText(conn, 'uname -sm'));
   if (!platform) throw new HelperError('unsupported', 'A temporary connection isn\u2019t available for this computer\u2019s system yet. It works on Linux and Mac computers.');
-  const binary = path.join(helperDir, helperBinaryName(platform));
-  try {
-    await fsp.access(binary);
-  } catch {
-    throw new HelperError('no-binary', `This RemoteHub server has no ${helperBinaryName(platform)} helper build.`);
-  }
+  // Checked before anything is created on the computer: a refused build uploads nothing.
+  const build = await readVerifiedHelperBuild(helperDir, helperBinaryName(platform), log);
   try {
     await sweepStaleHelpers({ conn, sftp, tmpBase, log, keeps: sweepCache, scope: sweepScope, ...sweep });
   } catch {
@@ -452,7 +517,7 @@ export async function deployHelper({ conn, sftp, helperDir, root, tokens = helpe
     const attrs = await sftpCall(sftp, 'lstat', dir);
     if (!attrs.isDirectory?.() && (attrs.mode & 0o170000) !== 0o040000) throw new HelperError('deploy', 'The helper directory could not be created safely.');
     await sftpCall(sftp, 'chmod', dir, 0o700);
-    await uploadFile(sftp, binary, exe, 0o700);
+    await writeExclusive(sftp, exe, build, 0o700);
     token = tokens.mint();
     await writeExclusive(sftp, tokenPath, Buffer.from(`${token}\n`), 0o600);
     const command = [

@@ -312,6 +312,29 @@ a service definition.
 
 Run `install --dry-run` first to see the exact files and commands for your host.
 
+## Build checks (SAA-335)
+
+The release workflow (`.github/workflows/helper-release.yml`) publishes the four builds
+with a `SHA256SUMS` file, in `sha256sum` format. `npm run build-agent` writes the same file
+next to the builds it makes. Before the server sends a build to a computer (temporary
+helper or one-click install), it reads the build once and compares its SHA-256 with that
+file. The bytes it checked are the bytes it sends.
+
+- Digest matches: the build is sent.
+- Digest differs, or `SHA256SUMS` cannot be read: the build is not sent, nothing is created
+  on the computer, and the owner sees "RemoteHub didn’t send the agent file ... isn’t the one
+  that was published ...".
+- `SHA256SUMS` is missing or does not list this build: the build is sent and the server log
+  says it is not confirmed. A build made by hand before this check keeps working this way.
+
+What this protects against: a damaged download, a truncated copy, or a build swapped
+in by mistake, when the `SHA256SUMS` you compare with came from somewhere else (for
+example the release page). Check a download yourself with `sha256sum -c SHA256SUMS`.
+
+What it does not protect against: anyone who can write to `HELPER_DIR` can replace a
+build and its `SHA256SUMS` together, and the check passes. The file next to the build is
+not a signature. Keep `HELPER_DIR` writable only by the people who manage the server.
+
 ## Temporary helper (SAA-299)
 
 RemoteHub can run this same binary temporarily on a host that has no persistent
@@ -319,7 +342,8 @@ agent. Nothing is installed and no service is created. In Files, the user clicks
 **Start temporary helper**. The server then:
 
 1. detects the OS/architecture with `uname -sm` over the session's SSH connection;
-2. picks `remotehub-agent-<linux|macos>-<x86_64|aarch64>` from the server's `HELPER_DIR`;
+2. picks `remotehub-agent-<linux|macos>-<x86_64|aarch64>` from the server's `HELPER_DIR`
+   and checks it against `SHA256SUMS` in that folder (see *Build checks* below);
 3. creates `/tmp/remotehub-helper-<random>` (0700, exclusive) over SFTP and uploads
    the binary (0700);
 4. mints a 32-byte single-use token (60 s TTL; the server stores only its SHA-256)

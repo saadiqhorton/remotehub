@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Agent builds**: the server checks each agent build in `HELPER_DIR` against `SHA256SUMS` before sending it
+  to a computer. A build that differs is refused with a plain message and nothing is uploaded. A missing
+  `SHA256SUMS` still sends the build, with a warning in the server log. `npm run build-agent` writes
+  `SHA256SUMS`. A new release workflow (`helper-release`) publishes the four builds with `SHA256SUMS` on a
+  version tag. See [agent/README.md](agent/README.md#build-checks-saa-335).
 - **Files**: a computer whose agent is connected outbound (registered with RemoteHub) now shows LIVE and
   updates on create, rename and delete without polling. Agents older than this keep polling.
 - **Files**: a per-computer setting, off by default, starts the temporary connection when Files opens
