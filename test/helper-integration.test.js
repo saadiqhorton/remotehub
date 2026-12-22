@@ -315,3 +315,43 @@ test('before deploying, stale own helper folders are swept; fresh, in-use, cwd-i
     await fixture.stop();
   }
 });
+
+test('a second temporary connection on the same host keeps a leftover folder without rescanning it (SAA-339 wiring)', { timeout: 60_000 }, async () => {
+  // The sweep's keep memory must reach the production path: sftp-bridge builds the
+  // scope, deployHelper passes it on. Without it every start re-runs the process and
+  // working-directory scans for the same kept folder.
+  const NOW = 1700010000;
+  const leftover = `/tmp/remotehub-helper-${'1'.repeat(16)}`;
+  const fixture = await startHelperFixture({
+    hostNow: NOW,
+    ps: `sshd: tester\n${leftover}/remotehub-agent --mode temporary --root /home/tester\n`, // in use: kept
+    extraEntries: [
+      [leftover, { type: 'dir', mode: 0o700, uid: 1000, mtime: NOW - 3 * 3600, atime: NOW - 3 * 3600 }],
+      [`${leftover}/remotehub-agent`, { type: 'file', mode: 0o700, uid: 1000, size: 4, mtime: NOW - 9000, content: Buffer.from('bin!') }],
+    ],
+  });
+  const { session, ssh } = fixture;
+  const scans = () => ({
+    ps: ssh.events.execs.filter((c) => c === 'ps -ww -A -o args=').length,
+    cwd: ssh.events.execs.filter((c) => c === CWD_COMMAND).length,
+  });
+  try {
+    await waitFor(() => session.helper.available && session.state === 'ready' && !session.pending, 'helper offered');
+    session.toggleHelper();
+    await waitFor(() => session.liveSource === 'helper', 'first temporary connection live');
+    assert.deepEqual(scans(), { ps: 1, cwd: 1 }, 'first start scans the leftover once');
+    assert.ok(fixture.remoteTree.has(`${leftover}/remotehub-agent`), 'leftover kept on first start');
+
+    session.toggleHelper();
+    await waitFor(() => session.helper.state === 'stopped', 'first temporary connection stopped');
+    session.toggleHelper();
+    await waitFor(() => session.liveSource === 'helper' && fixture.helpers.length === 2, 'second temporary connection live');
+
+    assert.deepEqual(scans(), { ps: 1, cwd: 1 }, 'second start does not rescan the kept folder');
+    assert.ok(fixture.remoteTree.has(`${leftover}/remotehub-agent`), 'leftover still kept on second start');
+    assert.ok(!ssh.events.sftp.rmdirs.includes(leftover), 'leftover never removed');
+    assert.ok(!ssh.events.sftp.opendirPaths.includes(leftover), 'leftover never listed on second start');
+  } finally {
+    await fixture.stop();
+  }
+});
