@@ -70,8 +70,9 @@ pub struct Capabilities {
 
 impl Capabilities {
     /// The capabilities a freshly started agent declares. Live directory watching
-    /// (SAA-297) is on; everything that needs a later milestone (desktop backends) stays off so the report never
-    /// overstates what the host can do.
+    /// (SAA-297) is on. Native desktop streaming stays off even on Windows: the
+    /// SAA-307 capture prototype lives in-process, but `nativeStream` stays false
+    /// until SAA-361/SAA-362 say otherwise. Other desktop backends stay off too.
     pub fn for_agent(mode: Mode, version: &str) -> Capabilities {
         Capabilities {
             version: CAPABILITIES_VERSION,
@@ -141,6 +142,6 @@ mod tests {
         assert!(capabilities.agent.available);
         assert_eq!(capabilities.agent.mode, Some(Mode::Persistent));
         assert!(capabilities.files.watch, "the agent ships the SAA-297 native watcher");
-        assert!(!capabilities.desktop.native_stream, "native streaming lands in SAA-307");
+        assert!(!capabilities.desktop.native_stream, "native streaming stays off until SAA-361/SAA-362");
     }
 }

@@ -3,8 +3,10 @@
 Cross-platform Rust agent for RemoteHub. It is the optional companion to the Node
 server: a small binary that can run as a **persistent** service on a host, or as a
 **temporary** helper uploaded for a single session. One codebase, one control
-protocol, two execution modes. Native desktop streaming is explicitly out of scope
-for this milestone.
+protocol, two execution modes. Native desktop streaming stays off on the product
+path (`capabilities.desktop.nativeStream` is always false). A Windows DXGI capture
+prototype (SAA-307) is in the agent for later measurement work; Desktop sessions
+still go through guacd.
 
 This crate is the foundation for the milestone tracked by SAA-280:
 
@@ -13,7 +15,7 @@ This crate is the foundation for the milestone tracked by SAA-280:
 | SAA-295 | Formalize and extend the versioned control protocol |
 | SAA-297 | Native filesystem watcher (`files.watch`) and true live file events |
 | SAA-299 | Temporary helper deployment over SSH/SFTP |
-| SAA-307 | Windows screen-capture prototype |
+| SAA-307 | Windows screen-capture prototype (DXGI; see [Desktop capture](#desktop-capture)) |
 
 ## Modes
 
@@ -35,6 +37,8 @@ wire (the `hello` event below).
 
 Requires a Rust toolchain. Outbound TLS (`wss://`) uses `rustls`, `ring`, and
 `webpki-roots`; the control protocol and inbound TCP listener stay dependency-free.
+Windows builds also pull the `windows` crate (DXGI / D3D11) as a target-specific
+dependency for the SAA-307 capture prototype. Linux and macOS do not.
 
 ```sh
 cd agent
@@ -163,6 +167,11 @@ operation passes one executable and argv, and anything else is rejected with `un
 | `shutdown` | — | Acknowledges, then stops the agent (any mode) |
 | `audio.start` | — | `{"mimetype":"audio/L16;rate=48000,channels=2"}`, then `audio` events; outbound connection only, advertised as `audio.capture` on Linux, macOS, and Windows; `unsupported` with the reason if no sound session runs |
 | `audio.stop` | — | `{"stopped":true\|false}`; the recorder is stopped. Disconnecting stops it too |
+| `desktop.capture.start` | optional `{"cursor":"include"\|"omit"}` | Prototype grab session; Windows DXGI or `unsupported_platform`. Not advertised in `hello.operations`. |
+| `desktop.capture.frame` | — | Metadata for one grab (pixels stay in-process) |
+| `desktop.capture.stop` | — | `{"stopped":true}` |
+| `desktop.capture.metrics` | — | Capture counters for the current session |
+| `desktop.capture.workload` | optional `frames`, `width`, `height`, `cursor` | FakeCapture harness; reproducible on every OS |
 | `desktopOffer`, `desktopAnswer`, `desktopIceCandidate`, `desktopClose` | — | Reserved: always `reserved` for now |
 
 Unsolicited events carry `"event"` instead of `"id"`: `hello` on connect, and
@@ -206,6 +215,75 @@ vouches for the surfaces it provides — it reports `terminal.ssh` and `files.sf
 false because those are SSH-transport features — so discovery (SAA-300) must merge
 this report into the host record rather than replace it.
 
+## Desktop capture
+
+SAA-307 adds a platform-agnostic `desktop` module. Shared code only sees
+`CaptureBackend`; Windows details stay behind `cfg(windows)`.
+
+| Platform | Backend | Notes |
+| --- | --- | --- |
+| Windows | DXGI Desktop Duplication (`desktop::windows`) | Primary output only; cursor include/omit, rotation, reopen on resolution or desktop change, capture metrics |
+| Others | Stub | `desktop.capture.start` returns `unsupported_platform` |
+
+With `cursor: include`, the real pointer shape (monochrome, color, or masked color) is
+composited onto the frame. Some display drivers draw the pointer into the desktop image
+themselves; DXGI then reports no separate pointer, and `omit` cannot remove it. Frames
+are always upright: DXGI hands out unrotated surfaces, and the agent turns them on the CPU.
+The pixel work is in `desktop/compose.rs` and is unit tested on every platform.
+
+Limits of this prototype, from Microsoft's documentation for
+[`DuplicateOutput`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput)
+and [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api):
+
+- The secure desktop (UAC prompt, lock screen) can only be captured by a LOCAL_SYSTEM
+  process. Grabs fail while it is up and recover afterwards.
+- The capture thread does not re-attach to a new input desktop (`SetThreadDesktop`), as
+  Microsoft's sample does.
+- On hybrid-graphics laptops, duplication can fail with `DXGI_ERROR_UNSUPPORTED` when the
+  process runs on the discrete GPU
+  ([known issue](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/error-when-dda-capable-app-is-against-gpu)).
+- By default only four processes in a session can duplicate at once. Protected content
+  arrives blacked out.
+
+`capabilities.desktop.nativeStream` stays **false** on every platform. guacd remains
+the primary Desktop path. The browser Auto selector is unchanged. Native streaming
+is not turned on for real sessions until later measurement work (SAA-361, SAA-362).
+
+`desktop.capture.workload` uses FakeCapture so the protocol can be tested on every OS.
+Its numbers are not capture performance; measure that with the benchmark below.
+
+### Measuring capture on Windows
+
+Run this on the Windows desktop you want to measure, signed in and unlocked. Do not run
+it from a service or an SSH shell: those have no interactive desktop to duplicate.
+
+No Rust or Visual C++ install is needed: every Windows CI run uploads a self-contained
+`capture_bench.exe` as the `capture_bench-windows-x64` artifact. Download it from the run's
+page (or with `gh run download <run-id> -n capture_bench-windows-x64`), unzip it into a
+folder, and double-click it. It is unsigned, so Windows SmartScreen may ask: choose
+**More info**, then **Run anyway**. It captures for 30 seconds, writes `frame.bmp` and
+`capture-results.txt` next to itself, and keeps its window open until you press Enter.
+
+With Rust and the MSVC build tools you can build and run it instead:
+
+```sh
+cd agent
+cargo run --release --example capture_bench -- --seconds 30 --out frame.bmp
+```
+
+During the 30 seconds, give it a realistic workload: scroll a long page, drag a window,
+play a video, rest the pointer over a text field and then a link (different pointer
+shapes), and change the resolution or rotation once in Display settings. Then:
+
+1. Keep `capture-results.txt`. `capture ms` is the cost of readback, rotation, and cursor
+   compositing per frame. `wait ms` is time the desktop had nothing new.
+2. Open `frame.bmp` and check that it is upright, has true colors, and shows the pointer
+   where it was with the right shape. It is a picture of your screen, so treat it as private.
+3. Note CPU use of `capture_bench.exe` in Task Manager; the tool does not measure it.
+
+`--cursor omit` leaves the pointer out; `--seconds N` changes the duration. To check a particular pointer or rotation in the
+saved image, set it up and keep it still until the run ends.
+
 ## Idle resource usage
 
 The agent is built to sit idle cheaply:
@@ -246,6 +324,7 @@ agent/
         ├── protocol.rs            # versioned envelope, handshake, ops
         ├── transport.rs           # newline-delimited JSON framing (stdio / TCP)
         ├── capabilities.rs        # versioned host capability model (SAA-285)
+        ├── desktop/               # capture abstraction, rotation/cursor pixels, DXGI (SAA-307)
         ├── files.rs               # listing + root confinement for the Files surface
         ├── system.rs              # OS / arch / hostname / CPU info
         ├── lifecycle.rs           # startup, request loop, shutdown, both modes

@@ -563,6 +563,7 @@ dependencies = [
  "screencapturekit",
  "wasapi",
  "webpki-roots 0.26.11",
+ "windows",
 ]
 
 [[package]]

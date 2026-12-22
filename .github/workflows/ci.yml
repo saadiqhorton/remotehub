@@ -64,3 +64,49 @@ jobs:
       - name: Test WASAPI silent-packet handling
         if: runner.os == 'Windows'
         run: cargo test --manifest-path vendor/wasapi/Cargo.toml --lib
+      # A benchmark the owner can run without a Rust or MSVC install. The static CRT
+      # means no Visual C++ redistributable; the import check below enforces that.
+      - name: Build the standalone capture benchmark
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-msvc --example capture_bench
+      - name: Check the benchmark needs no C runtime DLL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $imports = & $dumpbin.FullName /dependents target\x86_64-pc-windows-msvc\release\examples\capture_bench.exe
+          $imports
+          if ($LASTEXITCODE -ne 0 -or -not ($imports -match 'KERNEL32')) { throw "could not read the import table" }
+          if ($imports -match 'vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "capture_bench.exe depends on a C runtime DLL" }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: capture_bench-windows-x64
+          path: agent/target/x86_64-pc-windows-msvc/release/examples/capture_bench.exe
+          if-no-files-found: error
+          retention-days: 90
+      # Runs the uploaded file the way a double-click would (no arguments). A hosted
+      # runner's desktop is not a real workload.
+      - name: Try a real DXGI grab
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        run: |
+          mkdir capture-ci
+          cp target/x86_64-pc-windows-msvc/release/examples/capture_bench.exe capture-ci/
+          ./capture-ci/capture_bench.exe &
+          bench=$!
+          sleep 8
+          powershell -NoProfile -Command "Set-DisplayResolution -Width 1280 -Height 720 -Force" || echo "could not change resolution"
+          wait $bench
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: capture-ci
+          path: |
+            agent/capture-ci/frame.bmp
+            agent/capture-ci/capture-results.txt
+          if-no-files-found: ignore
+          retention-days: 7

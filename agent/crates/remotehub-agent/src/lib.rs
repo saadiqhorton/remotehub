@@ -12,6 +12,8 @@
 //! * [`transport`] — newline-delimited JSON over stdin/stdout or TCP.
 //! * [`audio`] — system sound capture streamed to the Desktop surface.
 //! * [`capabilities`] — the versioned host capability model (SAA-285).
+//! * [`desktop`] — native desktop capture abstraction (SAA-307; DXGI on Windows).
+//!   The product path keeps `desktop.nativeStream` false until SAA-361/SAA-362.
 //! * [`files`] — directory listing and root confinement for the Files surface.
 //! * [`system`] — OS, architecture, hostname, and CPU information.
 //! * [`lifecycle`] — startup, request loop, and shutdown for both modes.
@@ -26,6 +28,7 @@ pub mod audio;
 pub mod capabilities;
 pub mod config;
 pub mod commands;
+pub mod desktop;
 pub mod files;
 pub mod helper;
 pub mod install;
