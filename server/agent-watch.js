@@ -335,7 +335,8 @@ export function createRegistryWatch({ registry, hostId, send, log = () => {}, so
   let generation = 0; // bumped on every change, so a late reply is never applied
 
   const status = (s, extra = {}) => send({ t: 'watch-status', s, source, ...extra });
-  const usable = (record) => Boolean(record && registry.isConnected(hostId) && record.hello?.watch === true);
+  // An agent takes requests only after `authenticated`, so a connected but unauthenticated one is not usable yet.
+  const usable = (record) => Boolean(record && record.authenticated && registry.isConnected(hostId) && record.hello?.watch === true);
 
   const forget = () => {
     current?.unsubscribe();
@@ -398,22 +399,26 @@ export function createRegistryWatch({ registry, hostId, send, log = () => {}, so
   };
 
   const onRegistry = (id, connected) => {
-    if (id !== hostId) return;
-    if (connected) {
-      attach();
-      return;
-    }
+    if (id !== hostId || connected) return; // a connect is attached on `authenticated`, not here
     // The agent dropped every watch with its connection; in-flight replies are now stale.
     generation += 1;
     forget();
     if (desired) status('off', { path: desired, reason: 'agent disconnected' });
   };
   const unobserve = registry.observe(onRegistry);
+  // The agent is sent requests only once it has been sent `authenticated`.
+  const unobserveAuth = registry.onAuthenticated((id) => {
+    if (id === hostId) attach();
+  });
 
   return {
     /** True while the host's registered agent is connected and can watch. */
     available() {
       return usable(registry.get(hostId));
+    },
+    /** True while the registered agent confirmed the watch and has not stopped it. */
+    get live() {
+      return current !== null;
     },
     /**
      * Watch `path` (absolute SFTP path) through the registered agent, replacing any previous
@@ -435,6 +440,7 @@ export function createRegistryWatch({ registry, hostId, send, log = () => {}, so
     /** Release the watch and stop listening for the agent (the Files session ended). */
     close() {
       unobserve();
+      unobserveAuth();
       desired = null;
       generation += 1;
       releaseCurrent();

@@ -410,6 +410,30 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
   // { state: 'starting'|'running'|'stopping', promise?, handle? }
   let helper = null;
   let watchPath = null; // directory the browser last asked to watch
+  // SAA-333: one live watch serves the browser at a time. The registered agent takes over when it goes
+  // live, and the loopback agent or temporary helper takes over again when the registered watch stops.
+  // Statuses from the watch that is not serving are dropped, so they cannot clear the live state.
+  const sendAgentWatch = (message) => {
+    if (!registryWatch?.live) send(message);
+  };
+  const serveFromAgentWatch = () => {
+    if (!watchPath || registryWatch?.live) return;
+    if (agentWatch) return agentWatch.watch(watchPath);
+    // A helper being started or stopped reports its own status when ready.
+    if (!helper) send({ t: 'watch-status', s: 'off', path: watchPath, reason: 'live updates are disabled' });
+  };
+  const onRegistryWatch = (message) => {
+    if (message.t !== 'watch-status') return send(message); // fs-event: forwarded as-is
+    if (message.path !== watchPath) return; // a reply for a directory the browser has left
+    if (message.s === 'live') {
+      agentWatch?.unwatch();
+      return send(message);
+    }
+    // The registered watch stopped (agent gone, path refused, folder unavailable). The loopback agent
+    // or helper watches the same folder now, and reports its own status.
+    if (watchPath) return serveFromAgentWatch();
+    send(message);
+  };
   // SAA-336: the per-host "start automatically" setting is decided once per Files connection.
   // Any outcome (started, refused, failed, or a Start/Stop from the user) settles it, so a
   // failure is never retried and a Stop is never undone on the same connection.
@@ -465,7 +489,7 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
     open: (done) => conn.forwardOut('127.0.0.1', 0, '127.0.0.1', agentPort, done),
     // The agent's per-start token, read as this SSH user (file is 0600).
     readToken: (done) => readAgentToken(sftp, done),
-    send,
+    send: sendAgentWatch,
     log,
     onSettled: (agentUp) => decideAutoHelper(agentUp),
     ...agentPresence('agent'),
@@ -508,12 +532,12 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
       helper = { state: 'running', handle };
       // Live updates now come from the helper's exec channel.
       agentWatch?.close();
-      agentWatch = createAgentWatch({ source: 'helper', open: handle.open, readToken: handle.readToken, send, log, ...agentPresence('helper') });
+      agentWatch = createAgentWatch({ source: 'helper', open: handle.open, readToken: handle.readToken, send: sendAgentWatch, log, ...agentPresence('helper') });
       send({ t: 'helper-status', s: 'running', platform: `${handle.platform.os}-${handle.platform.arch}` });
       handle.onExit(() => {
         if (helper?.handle === handle && helper.state === 'running') stopHelper('The temporary connection ended.');
       });
-      if (watchPath) agentWatch.watch(watchPath);
+      serveFromAgentWatch();
       return handle;
     }, (error) => {
       if (helper === starting) helper = null;
@@ -529,17 +553,14 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
     send({ t: 'helper-status', s: 'stopping' });
     agentWatch?.close();
     agentWatch = null;
-    if (watchPath) send({ t: 'watch-status', s: 'off', source: 'helper', path: watchPath, reason });
+    if (watchPath) sendAgentWatch({ t: 'watch-status', s: 'off', source: 'helper', path: watchPath, reason });
     current.handle.stop().then((report) => {
       if (helper === current) helper = null;
       if (closed) return;
       send({ t: 'helper-status', s: 'stopped', cleaned: report.cleaned, reason });
       // Fall back to the persistent agent if there is one, else polling.
       agentWatch = makePortWatch();
-      if (watchPath) {
-        if (agentWatch) agentWatch.watch(watchPath);
-        else send({ t: 'watch-status', s: 'off', path: watchPath, reason: 'live updates are disabled' });
-      }
+      serveFromAgentWatch();
     });
   };
 
@@ -907,7 +928,7 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
           isClosed: () => closed,
         });
         agentWatch = makePortWatch();
-        if (registry) registryWatch = createRegistryWatch({ registry, hostId: host.id, send, log });
+        if (registry) registryWatch = createRegistryWatch({ registry, hostId: host.id, send: onRegistryWatch, log });
         send({ t: 'status', s: 'ready' });
         if (helperDir) send({ t: 'helper-status', s: 'available' });
         if (helperDir && host.filesAutoHelper === true) {
@@ -1042,12 +1063,7 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
           agentWatch?.unwatch();
           break;
         }
-        if (!agentWatch) {
-          // A helper being started or stopped reports its own status when ready.
-          if (!helper) send({ t: 'watch-status', s: 'off', path, reason: 'live updates are disabled' });
-          return;
-        }
-        agentWatch.watch(path);
+        serveFromAgentWatch();
         break;
       }
       case 'unwatch':

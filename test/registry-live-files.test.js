@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import WebSocket from 'ws';
 import { fingerprintOf } from '../server/ssh-bridge.js';
 import { AgentRegistry } from '../server/agent-registry.js';
-import { createRegistryWatch } from '../server/agent-watch.js';
+import { DEFAULT_AGENT_PORT, createRegistryWatch } from '../server/agent-watch.js';
 import { startFakeSshServer } from './helpers/fake-ssh-server.js';
 import { httpClient, openAgent, startTestApp } from './helpers/app-harness.js';
 import { makeDocument } from './helpers/fake-dom.js';
@@ -37,7 +37,11 @@ function harness({ watch = true } = {}) {
   const out = [];
   const watcher = createRegistryWatch({ registry, hostId: 'host-1', send: (message) => out.push(message), timeoutMs: 2000 });
   const socket = fakeSocket();
-  const connect = (hello = { watch }) => registry.connect('host-1', { ws: socket, credentialId: 'cred', hello });
+  // The bridge registers the agent, then sends `authenticated`; the harness does both.
+  const connect = (hello = { watch }) => {
+    registry.connect('host-1', { ws: socket, credentialId: 'cred', hello });
+    registry.authenticate('host-1', socket);
+  };
   // Answer the agent's last request the way the agent does: a reply with the same id.
   const reply = (request, result, ok = true) => {
     const message = ok ? { id: request.id, ok: true, result } : { id: request.id, ok: false, error: { code: 'unsupported', message: result } };
@@ -157,6 +161,19 @@ describe('registered agent live watch (unit, real AgentRegistry)', { concurrency
     assert.deepEqual(h.out, [{ t: 'watch-status', s: 'live', source: 'agent', path: '/home/tester' }]);
   });
 
+  test('a watch wanted before the agent connects is sent only after it authenticates', async () => {
+    const h = harness();
+    assert.equal(h.watcher.watch('/home/tester'), false);
+    h.registry.connect('host-1', { ws: h.socket, credentialId: 'cred', hello: { watch: true } });
+    assert.deepEqual(h.socket.sent, [], 'nothing is sent while the agent is still unauthenticated');
+    h.registry.authenticate('host-1', h.socket);
+    const request = h.lastRequest('watchDirectory');
+    assert.deepEqual(request.params, { path: '/home/tester' });
+    h.reply(request, { watchId: 2, path: '/home/tester' });
+    await sleep(0);
+    assert.deepEqual(h.out, [{ t: 'watch-status', s: 'live', source: 'agent', path: '/home/tester' }]);
+  });
+
   test('a disconnect reports off, and a reconnect with files.watch goes live again', async () => {
     const h = harness();
     h.connect();
@@ -169,6 +186,7 @@ describe('registered agent live watch (unit, real AgentRegistry)', { concurrency
     h.out.length = 0;
     const next = fakeSocket();
     h.registry.connect('host-1', { ws: next, credentialId: 'cred', hello: { watch: true } });
+    h.registry.authenticate('host-1', next);
     const request = next.sent.find((frame) => frame.op === 'watchDirectory');
     assert.deepEqual(request.params, { path: '/home/tester' });
     h.registry.get('host-1').resolveRequest({ id: request.id, ok: true, result: { watchId: 1 } });
@@ -216,10 +234,76 @@ async function waitFor(predicate, label, timeout = 8000) {
   }
 }
 
-async function startOutboundFixture({ watch = true } = {}) {
-  const fixture = { timers: new Set(), outbound: [], remoteTree: null, agents: [] };
-  fixture.env = await startTestApp({ agentPort: 0 });
-  fixture.ssh = await startFakeSshServer({ onSftpTree(tree) { fixture.remoteTree = tree; } });
+const LOOPBACK_TOKEN = 'c0ffee'.repeat(10) + 'beef';
+
+// The persistent loopback agent (SAA-298), reached through the SSH session like the real one.
+// It records watches and releases; it never emits anything unless the test says so.
+function startFakeLoopbackAgent() {
+  const watches = []; // { watchId, path } in request order
+  const unwatches = []; // watchIds released
+  const sockets = new Set();
+  let nextWatch = 500;
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    const write = (frame) => socket.write(`${JSON.stringify(frame)}\n`);
+    write({ event: 'hello', protocol: 1, name: 'remotehub-agent', version: '0.1.0', mode: 'persistent', capabilities: { files: { watch: true } } });
+    let buffer = '';
+    let authorized = false;
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        const request = JSON.parse(buffer.slice(0, index));
+        buffer = buffer.slice(index + 1);
+        if (!authorized) {
+          if (request.op !== 'hello' || request.params?.token !== LOOPBACK_TOKEN) return socket.end();
+          authorized = true;
+          write({ id: request.id, ok: true, result: { event: 'authenticated', protocol: 1, mode: 'persistent' } });
+          continue;
+        }
+        if (request.op === 'watchDirectory') {
+          const watch = { watchId: nextWatch++, path: request.params.path };
+          watches.push(watch);
+          write({ id: request.id, ok: true, result: watch });
+        } else if (request.op === 'unwatchDirectory') {
+          unwatches.push(request.params.watchId);
+          write({ id: request.id, ok: true, result: { watchId: request.params.watchId, stopped: true } });
+        }
+      }
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+    port: server.address().port,
+    watches: () => watches.slice(),
+    unwatches: () => unwatches.slice(),
+    emit(frame) { for (const socket of sockets) socket.write(`${JSON.stringify(frame)}\n`); },
+    close: () => new Promise((done) => { for (const socket of sockets) socket.destroy(); server.close(() => done()); }),
+  })));
+}
+
+async function startOutboundFixture({ watch = true, loopback = false, autoConnect = true } = {}) {
+  const fixture = { timers: new Set(), outbound: [], remoteTree: null, agents: [], dropped: [], refused: 0, watchRequests: 0, refuseWatch: false };
+  fixture.env = await startTestApp({ agentPort: loopback ? DEFAULT_AGENT_PORT : 0 });
+  fixture.loopback = loopback ? await startFakeLoopbackAgent() : null;
+  const sftpEntries = loopback ? [
+    [`${HOME}/.remotehub`, { type: 'dir', mode: 0o700 }],
+    [`${HOME}/.remotehub/agent-local-token`, { type: 'file', mode: 0o600, size: LOOPBACK_TOKEN.length + 1, mtime: 1700000600, atime: 1700000600, content: Buffer.from(`${LOOPBACK_TOKEN}\n`) }],
+  ] : [];
+  fixture.ssh = await startFakeSshServer({
+    sftpEntries,
+    onSftpTree(tree) { fixture.remoteTree = tree; },
+    onTcpip(info, accept, reject) {
+      if (!loopback || info.destIP !== '127.0.0.1' || info.destPort !== DEFAULT_AGENT_PORT) return reject();
+      const channel = accept();
+      const socket = net.connect(fixture.loopback.port, '127.0.0.1');
+      channel.pipe(socket).pipe(channel);
+      socket.on('error', () => channel.destroy());
+      socket.on('close', () => channel.destroy());
+      channel.on('close', () => socket.destroy());
+    },
+  });
   const { env, ssh, outbound, timers } = fixture;
   const client = httpClient(env.base, env.origin);
   fixture.client = client;
@@ -237,9 +321,26 @@ async function startOutboundFixture({ watch = true } = {}) {
     const socket = openAgent(env.base);
     fixture.agents.push(socket);
     await socket.opened;
+    // Like the real agent (lifecycle.rs wait_authenticated), requests that arrive before
+    // `authenticated` are discarded without a reply.
+    let authenticated = false;
     socket.ws.on('message', (data) => {
       const message = JSON.parse(data.toString('utf8'));
+      if (message.event === 'authenticated') {
+        authenticated = true;
+        return;
+      }
+      if (!message.op) return;
+      if (!authenticated) {
+        fixture.dropped.push(message.op);
+        return;
+      }
       if (message.op === 'watchDirectory') {
+        if (fixture.refuseWatch) {
+          fixture.refused += 1;
+          socket.send({ id: message.id, ok: false, error: { code: 'unsupported', message: 'path is outside the agent root' } });
+          return;
+        }
         fixture.watchRequests = (fixture.watchRequests ?? 0) + 1;
         socket.send({ id: message.id, ok: true, result: { watchId: fixture.watchRequests, path: message.params.path } });
       } else if (message.op === 'unwatchDirectory') {
@@ -275,13 +376,15 @@ async function startOutboundFixture({ watch = true } = {}) {
   vm.runInContext(domSource.replace(/^export /gm, '') + '\n' + fileSource.replace("import { el } from './dom.js';", '').replace(/^export /gm, '') + '\nglobalThis.FileSession = FileSession;', context);
   fixture.session = new context.FileSession({ host: created.body.host });
   fixture.session.show();
-  fixture.session.connect('correct horse');
+  fixture.connectBrowser = () => fixture.session.connect('correct horse');
+  if (autoConnect) fixture.connectBrowser();
   fixture.lists = () => outbound.filter((m) => m.t === 'list').length;
   fixture.stop = async () => {
     fixture.session?.dispose();
     for (const id of timers) clearTimeout(id);
     for (const agent of fixture.agents) agent.ws.terminate();
     await ssh?.close();
+    await fixture.loopback?.close();
     await env.stop();
   };
   return fixture;
@@ -346,6 +449,88 @@ describe('outbound agent live files (end to end)', { concurrency: 1 }, () => {
       agent.ws.close();
       await waitFor(() => session.liveBadge.hidden === true && session.pollTimer !== null, 'polling after the agent went away');
       assert.match(session.notice, /Live updates paused/);
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test('a watch wanted before the agent connects starts once the agent authenticates, not during connect', { timeout: 60_000 }, async () => {
+    const fixture = await startOutboundFixture();
+    const { session } = fixture;
+    try {
+      await waitFor(() => !session.pending && session.pollTimer !== null, 'polling before any agent');
+      await waitFor(() => fixture.outbound.some((m) => m.t === 'watch' && m.path === HOME), 'the browser asked to watch home');
+      await fixture.registerAgent();
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live watch once the agent authenticated', 4000);
+      assert.deepEqual(fixture.dropped, [], 'no request reached the agent before it authenticated');
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test('a registered agent that goes live releases the loopback watch, so events are not doubled', { timeout: 60_000 }, async () => {
+    const fixture = await startOutboundFixture({ loopback: true });
+    const { session } = fixture;
+    try {
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live through the loopback agent');
+      const [loopbackWatch] = fixture.loopback.watches();
+      assert.equal(loopbackWatch?.path, HOME);
+      await fixture.registerAgent();
+      await waitFor(() => fixture.watchRequests === 1, 'the registered agent took the watch');
+      await waitFor(() => fixture.loopback.unwatches().includes(loopbackWatch.watchId), 'the loopback watch was released');
+      await waitFor(() => !session.pending, 'settled');
+      assert.equal(session.livePath, HOME, 'the browser stays live throughout');
+      await sleep(500); // the catch-up re-list that follows going live has run
+      const before = fixture.lists();
+      fixture.loopback.emit({ event: 'filesystemEvent', watchId: loopbackWatch.watchId, change: 'create', path: `${HOME}/dup.txt` });
+      await sleep(400);
+      assert.equal(fixture.lists(), before, 'a released loopback watch sends no refresh');
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test('when the registered agent disconnects, the loopback watch takes over for the same folder', { timeout: 60_000 }, async () => {
+    const fixture = await startOutboundFixture({ loopback: true, autoConnect: false });
+    const { session } = fixture;
+    try {
+      const agent = await fixture.registerAgent();
+      fixture.connectBrowser();
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live through the registered agent');
+      assert.deepEqual(fixture.loopback.watches(), [], 'the loopback agent is not asked while the registered agent serves');
+      agent.ws.close();
+      await waitFor(() => fixture.loopback.watches().some((w) => w.path === HOME), 'loopback watch after the registered agent left', 4000);
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live again through the loopback agent', 4000);
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test('when the registered agent refuses the path, the loopback watch serves it', { timeout: 60_000 }, async () => {
+    const fixture = await startOutboundFixture({ loopback: true, autoConnect: false });
+    const { session } = fixture;
+    try {
+      fixture.refuseWatch = true;
+      await fixture.registerAgent();
+      fixture.connectBrowser();
+      await waitFor(() => fixture.loopback.watches().some((w) => w.path === HOME), 'loopback watch after the registered agent refused', 4000);
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live through the loopback agent', 4000);
+      assert.equal(fixture.refused, 1, 'the registered agent was asked once and refused');
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test('when the registered agent reports the folder unavailable, the loopback watch takes over', { timeout: 60_000 }, async () => {
+    const fixture = await startOutboundFixture({ loopback: true, autoConnect: false });
+    const { session } = fixture;
+    try {
+      const agent = await fixture.registerAgent();
+      fixture.connectBrowser();
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live through the registered agent');
+      agent.send({ event: 'filesystemEvent', watchId: fixture.watchRequests, change: 'unavailable', path: HOME });
+      await waitFor(() => fixture.loopback.watches().some((w) => w.path === HOME), 'loopback watch after the registered agent reported unavailable', 4000);
+      await waitFor(() => session.livePath === HOME && !session.pending, 'live through the loopback agent', 4000);
     } finally {
       await fixture.stop();
     }

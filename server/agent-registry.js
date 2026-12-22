@@ -23,12 +23,34 @@ export class AgentRegistry {
     this.connections = new Map();
     this.nextRequestId = 1;
     this.observers = new Set();
+    this.authObservers = new Set();
   }
 
   /** Call `fn(hostId, connected)` whenever a host's agent connects or goes away. */
   observe(fn) {
     this.observers.add(fn);
     return () => this.observers.delete(fn);
+  }
+
+  /**
+   * Call `fn(hostId)` once a connected agent has been sent `authenticated`. Agents discard
+   * requests that arrive before that event, so anything that sends to an agent on connect
+   * must wait for this rather than for `observe`.
+   */
+  onAuthenticated(fn) {
+    this.authObservers.add(fn);
+    return () => this.authObservers.delete(fn);
+  }
+
+  /** Called by the bridge right after it sends `authenticated` on `ws`. */
+  authenticate(hostId, ws) {
+    const record = this.connections.get(hostId);
+    if (!record || record.ws !== ws || record.authenticated) return false;
+    record.authenticated = true;
+    for (const fn of this.authObservers) {
+      try { fn(hostId); } catch { /* an observer must not break registration */ }
+    }
+    return true;
   }
 
   notify(hostId, connected) {
@@ -57,6 +79,7 @@ export class AgentRegistry {
       credentialId,
       hello: hello || null,
       connectedAt: new Date().toISOString(),
+      authenticated: false, // set by authenticate(), once `authenticated` has been sent
       ws,
       pending: new Map(),
       // Unsolicited agent events (SAA-333 filesystemEvent) go to these listeners.

@@ -119,6 +119,8 @@ export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostS
       hostId: host.id,
       mode: parsed.hello.mode === 'temporary' ? 'temporary' : 'persistent',
     });
+    // Only now may the agent be sent requests (SAA-333 watches are sent from this point).
+    registry.authenticate(host.id, ws);
   });
 
   ws.on('error', (err) => {
