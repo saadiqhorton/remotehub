@@ -46,3 +46,15 @@ setting fixes.
 
 At least 3 independent runs per case, at least 150 keypresses per run, random 200-500 ms gaps.
 Percentiles are nearest-rank. A key with no pixel change within 3 s is counted as lost.
+
+## Amendment, still before any measurement
+
+The run was then restricted to CPU core 1 (every container, the builds and the driver script),
+so that the host's live services keep the other core. The limits above are unchanged. Effects:
+
+- "The targets and the headless browser share the same two cores" is now one core, shared with
+  guacd and the server too.
+- C3 (guacd total at most one core) cannot be breached under this restriction. It can only be
+  reported as how much of that one core guacd used.
+- The test stack is stopped if the host's 1-minute load average passes 4. A case stopped that way
+  is reported with the keys collected before the stop and does not count as a full run.
