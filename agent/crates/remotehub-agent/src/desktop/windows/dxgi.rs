@@ -300,8 +300,9 @@ impl CaptureBackend for DxgiCapture {
 
     fn start(&mut self, config: CaptureConfig) -> Result<(), CaptureError> {
         self.stop()?;
-        self.metrics.cursor_mode = config.cursor.as_str();
         let state = Self::open()?;
+        // Counters describe one session.
+        self.metrics = CaptureMetrics { backend: "dxgi", cursor_mode: config.cursor.as_str(), ..CaptureMetrics::default() };
         self.metrics.last_width = state.width;
         self.metrics.last_height = state.height;
         self.state = Some(state);

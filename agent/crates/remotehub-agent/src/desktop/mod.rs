@@ -189,7 +189,8 @@ impl CaptureBackend for FakeCapture {
     }
 
     fn start(&mut self, config: CaptureConfig) -> Result<(), CaptureError> {
-        self.metrics.cursor_mode = config.cursor.as_str();
+        // Counters describe one session.
+        self.metrics = CaptureMetrics { backend: "fake", cursor_mode: config.cursor.as_str(), ..CaptureMetrics::default() };
         self.config = Some(config);
         Ok(())
     }
@@ -312,6 +313,9 @@ mod tests {
         assert_eq!(frame.width, 128);
         assert_eq!(frame.height, 96);
         assert_eq!(capture.metrics().resolution_resets, 1);
+        capture.start(CaptureConfig::default()).unwrap();
+        assert_eq!(capture.metrics().frames_captured, 0, "counters restart with the session");
+        assert_eq!(capture.metrics().resolution_resets, 0);
     }
 
     #[test]
