@@ -13,6 +13,7 @@
 //   npm run build-agent -- --target linux-x86_64
 //   npm run build-agent -- --out ./somewhere/else
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -115,6 +116,26 @@ async function buildTarget(target, outDir) {
   console.log(`built ${name}`);
 }
 
+// SAA-335: SHA256SUMS next to the builds, in the format the server checks (server/helper-deploy.js).
+// It lists every build in the folder, so a later single-target run keeps the list complete.
+export const CHECKSUMS_FILE = 'SHA256SUMS';
+
+export async function writeChecksums(outDir) {
+  const names = knownTargets().map((target) => binaryName(target));
+  const lines = [];
+  for (const name of names) {
+    let data;
+    try {
+      data = await fs.readFile(path.join(outDir, name));
+    } catch {
+      continue;
+    }
+    lines.push(`${createHash('sha256').update(data).digest('hex')}  ${name}`);
+  }
+  await fs.writeFile(path.join(outDir, CHECKSUMS_FILE), lines.length ? `${lines.join('\n')}\n` : '');
+  return lines.length;
+}
+
 async function main() {
   const { targets, out } = parseArgs(process.argv.slice(2));
   await fs.mkdir(out, { recursive: true });
@@ -142,8 +163,9 @@ async function main() {
     }
   }
   for (const target of buildable) await buildTarget(target, out);
+  const checked = await writeChecksums(out);
   console.log('');
-  console.log(`Agent builds in ${out}:`);
+  console.log(`Agent builds in ${out} (${CHECKSUMS_FILE} lists ${checked}):`);
   for (const file of await fs.readdir(out)) console.log(`  ${file}`);
   if (skipped.length) {
     console.log('');

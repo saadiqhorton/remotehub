@@ -98,6 +98,11 @@ npm run build-agent -- --target linux-x86_64
 
 The supported names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, and `macos-aarch64`.
 Compose mounts `./agent-build` read-only at `/app/agent-build` and points `HELPER_DIR` there.
+`npm run build-agent` also writes `SHA256SUMS` into that folder. The server checks each build
+against it before sending it to a computer; a build that differs is refused, and a missing or
+unlisted entry is sent with a warning in the server log. Release builds ship their own
+`SHA256SUMS` (see `.github/workflows/helper-release.yml`). Limits of this check are in
+`agent/README.md` under *Build checks*.
 The owner can also run the agent by hand: "Create agent key" shows a ready-made command.
 
 For logs and shutdown, use `docker compose logs -f` and `docker compose down`.

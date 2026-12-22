@@ -19,8 +19,8 @@ import ssh2 from 'ssh2';
 import { AGENT_CLOSE, redactSecrets } from './agent-auth.js';
 import { AUTH_TIMEOUT_MS, describeSocketError, describeSshError, fingerprintOf, keyTypeOf, openSocket } from './ssh-bridge.js';
 import {
-  HELPER_TMP_BASE, HelperError, execText, helperBinaryName, parsePlatform, removeHelperFiles,
-  shellQuote, sftpCall, uploadFile, writeExclusive,
+  HELPER_TMP_BASE, HelperError, execText, helperBinaryName, parsePlatform, readVerifiedHelperBuild,
+  removeHelperFiles, shellQuote, sftpCall, writeExclusive,
 } from './helper-deploy.js';
 
 const { Client } = ssh2;
@@ -53,6 +53,7 @@ export const INSTALL_STATUS = {
   exec: 502,
   unsupported: 400,
   'no-binary': 503,
+  'build-mismatch': 503,
   deploy: 502,
   'install-rejected': 502,
   'install-failed': 502,
@@ -201,17 +202,14 @@ async function detectPlatform(conn) {
   return platform;
 }
 
-async function binaryFor(helperDir, platform) {
-  const name = helperBinaryName(platform);
-  const missing = new HelperError('no-binary', `This RemoteHub server has no agent build for that system (${platform.os}, ${platform.arch}).`);
-  if (!helperDir) throw missing;
-  const file = path.join(helperDir, name);
+async function buildFor(helperDir, platform, log) {
+  if (!helperDir) throw new HelperError('no-binary', `This RemoteHub server has no agent build for that system (${platform.os}, ${platform.arch}).`);
   try {
-    await fsp.access(file);
-  } catch {
-    throw missing;
+    return await readVerifiedHelperBuild(helperDir, helperBinaryName(platform), log);
+  } catch (error) {
+    if (error.code === 'no-binary') throw new HelperError('no-binary', `This RemoteHub server has no agent build for that system (${platform.os}, ${platform.arch}).`);
+    throw error;
   }
-  return file;
 }
 
 /** Run the agent's installer over an exec channel; resolves with its exit code and the stderr tail. */
@@ -271,7 +269,8 @@ async function runInstall({ store, registry, host: hostRef, password, acceptFing
     sftp = await openSftp(conn);
     const platform = await detectPlatform(conn);
     label = `${platform.os}-${platform.arch}`;
-    const binary = await binaryFor(helperDir, platform);
+    // Checked before the folder is created: a refused build leaves nothing on the computer.
+    const build = await buildFor(helperDir, platform, log);
 
     // A fresh folder that nothing else can name: mkdir fails if the name is taken.
     dir = `${tmpBase}/${INSTALL_DIR_PREFIX}${randomBytes(8).toString('hex')}`;
@@ -282,7 +281,7 @@ async function runInstall({ store, registry, host: hostRef, password, acceptFing
     const attrs = await sftpCall(sftp, 'lstat', dir);
     if ((attrs.mode & S_IFMT) !== S_IFDIR) throw new HelperError('deploy', 'The install folder could not be created safely on this computer.');
     await sftpCall(sftp, 'chmod', dir, 0o700);
-    await uploadFile(sftp, binary, exe, 0o700);
+    await writeExclusive(sftp, exe, build, 0o700);
 
     // The credential is issued only once the agent is on the computer, so a failed upload leaves no key behind.
     const issued = await store.issueAgentCredential(hostId);
