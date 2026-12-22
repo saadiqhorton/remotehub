@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Files**: a per-computer setting, off by default, starts the temporary connection when Files opens
+  (skipped while the installed agent is connected; never retried after a failure or a Stop).
 - **Temporary helper**: hosts with leftover helper folders start faster. Folders the cleanup chose
   to keep are remembered for a while instead of being re-scanned on every start.
 

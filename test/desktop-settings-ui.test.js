@@ -93,9 +93,12 @@ function makeFixture() {
 }
 
 function hostFormFields() {
-  return Object.fromEntries([
-    'name', 'address', 'port', 'username', 'desktopPort', 'desktopProtocol', 'desktopUsername', 'desktopDomain',
-  ].map((key) => [key, { value: '', focus() {} }]));
+  return {
+    ...Object.fromEntries([
+      'name', 'address', 'port', 'username', 'desktopPort', 'desktopProtocol', 'desktopUsername', 'desktopDomain',
+    ].map((key) => [key, { value: '', focus() {} }])),
+    filesAutoHelper: { checked: false, focus() {} },
+  };
 }
 
 function mountHostDialog(document) {

@@ -86,8 +86,11 @@ export function readAgentToken(sftp, done, path = AGENT_TOKEN_PATH) {
  * @param {'agent'|'helper'} [options.source] Which component serves the watch
  *   (persistent agent or SAA-299 temporary helper); reported in every
  *   `watch-status` so the browser can show which one is live.
+ * @param {(agentUp: boolean) => void} [options.onSettled] Called once, with the
+ *   outcome of the first connection attempt (SAA-336): true when the agent said
+ *   hello, false when it could not be reached.
  */
-export function createAgentWatch({ open, readToken = (done) => done(null, null), send, log = () => {}, now = Date.now, source = 'agent', onAgent = () => {}, onAgentLost = () => {} }) {
+export function createAgentWatch({ open, readToken = (done) => done(null, null), send, log = () => {}, now = Date.now, source = 'agent', onAgent = () => {}, onAgentLost = () => {}, onSettled = () => {} }) {
   let stream = null;
   let state = 'idle'; // idle | connecting | handshake | ready | failed | closed
   let lastFailure = 0;
@@ -101,6 +104,12 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
 
   let greeting = null; // the agent's hello frame, kept until the handshake completes
   let announced = false; // onAgent fired and onAgentLost not yet
+  let settled = false; // onSettled already fired
+  const settle = (agentUp) => {
+    if (settled) return;
+    settled = true;
+    try { onSettled(agentUp); } catch {}
+  };
   const lost = () => {
     if (!announced) return;
     announced = false;
@@ -122,6 +131,7 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
   const fail = (reason) => {
     if (state === 'closed') return;
     const wasLive = Boolean(current) || state === 'ready';
+    settle(false);
     clearTimeout(helloTimer);
     state = 'failed';
     lastFailure = now();
@@ -184,6 +194,7 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
       }
       clearTimeout(helloTimer);
       state = 'ready';
+      settle(true);
       log('agent watch ready');
       if (greeting) {
         announced = true;
@@ -264,6 +275,11 @@ export function createAgentWatch({ open, readToken = (done) => done(null, null),
       desired = path;
       if (state === 'ready') applyDesired();
       else connect();
+    },
+    /** Connect and handshake without watching anything (SAA-336 presence check). */
+    probe() {
+      if (state === 'closed') return;
+      connect();
     },
     /** Stop watching (navigation to a non-directory view, tab hidden). */
     unwatch() {

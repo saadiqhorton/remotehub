@@ -9,7 +9,11 @@ it from any browser in tabs. Styled with the [Editorial Mono](design-system/edit
 
 - **Terminal**: SSH sessions in tabs, with a fingerprint check on first connect; later connections are
   blocked if a server's identity changes.
-- **Files**: browse, search, view, upload, rename, and delete over SFTP.
+- **Files**: browse, search, view, upload, rename, and delete over SFTP. A computer without the installed
+  agent can get live updates from a temporary connection: nothing is installed, and it is removed when you
+  stop it or close Files. Start it with the button in Files, or turn on **Start the temporary connection when
+  Files opens** in that computer's settings (off by default). The automatic start is skipped while the
+  installed agent is connected, and it runs at most once per Files connection.
 - **Desktop**: VNC and RDP in the browser through [guacd](deploy/guacd.md), including remote sound.
 - **Agent** (optional): a small Rust service on a computer that adds live file events and desktop sound,
   and can be installed from RemoteHub with one click. See [`agent/README.md`](agent/README.md).

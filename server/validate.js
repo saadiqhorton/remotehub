@@ -50,6 +50,11 @@ export function validateHost(body) {
     username,
   };
   if ('desktopPort' in body) host.desktopPort = validateOptionalPort(body.desktopPort, 'Desktop port');
+  // SAA-336: only sent when the form (or API client) sets it; an edit that omits it keeps the stored value.
+  if ('filesAutoHelper' in body) {
+    if (typeof body.filesAutoHelper !== 'boolean') throw new ValidationError('Start automatically must be on or off.');
+    host.filesAutoHelper = body.filesAutoHelper;
+  }
   return host;
 }
 

@@ -96,6 +96,8 @@ function publicHost(host, { connected = false, live = null } = {}) {
     agent: publicAgentStatus(host, connected),
     // SAA-350: optional port for Check desktop options, even before desktop settings exist.
     desktopPort: Number.isInteger(host.desktopPort) ? host.desktopPort : null,
+    // SAA-336: start the temporary connection by itself when Files opens (off by default).
+    filesAutoHelper: host.filesAutoHelper === true,
     // SAA-302: server-held desktop settings; the password is never returned.
     desktop: publicDesktopSettings(host.desktop),
     // SAA-300: capabilities as negotiated right now (stored agentless baseline merged

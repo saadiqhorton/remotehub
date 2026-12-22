@@ -136,6 +136,14 @@
           </label>
           <button type="button" class="btn btn-ghost btn-small" id="clear-desktop-btn" hidden>Clear desktop settings</button>
         </div>
+        <div class="files-box" id="host-files">
+          <span class="label">Files</span>
+          <label class="check-field">
+            <input type="checkbox" name="filesAutoHelper" aria-describedby="files-auto-hint">
+            <span>Start the temporary connection when Files opens</span>
+          </label>
+          <p class="hint" id="files-auto-hint">Off unless you turn it on. When it is on, opening Files for this computer starts a temporary connection by itself, with nothing installed. The connection is removed when you stop it or close Files. If the RemoteHub agent is already running on this computer, nothing is started.</p>
+        </div>
         <div class="fingerprint-box" id="host-fingerprint" hidden>
           <span class="label">Computer ID</span>
           <p class="hint">RemoteHub saved this the first time you connected, so it can tell if a different computer answers.</p>

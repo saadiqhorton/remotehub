@@ -408,6 +408,11 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
   // { state: 'starting'|'running'|'stopping', promise?, handle? }
   let helper = null;
   let watchPath = null; // directory the browser last asked to watch
+  // SAA-336: the per-host "start automatically" setting is decided once per Files connection.
+  // Any outcome (started, refused, failed, or a Start/Stop from the user) settles it, so a
+  // failure is never retried and a Stop is never undone on the same connection.
+  let autoHelperArmed = false; // the host's setting was on when this connection became ready
+  let autoHelperDecided = false;
 
   const send = (message) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
@@ -458,8 +463,24 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
     readToken: (done) => readAgentToken(sftp, done),
     send,
     log,
+    onSettled: (agentUp) => decideAutoHelper(agentUp),
     ...agentPresence('agent'),
   }) : null);
+
+  // A persistent agent already vouches for this host (registered outbound, or reached on
+  // loopback by another Files session). A temporary helper is then not needed.
+  const persistentAgentUp = () => (hostStatus?.reports(host.id) ?? []).some((report) => report.source !== 'helper');
+
+  // SAA-336: called once with whether a persistent agent answered. Starts the same
+  // temporary helper the Start button starts, so cleanup and teardown are identical.
+  const decideAutoHelper = (agentUp) => {
+    if (!autoHelperArmed || autoHelperDecided || closed) return;
+    autoHelperDecided = true;
+    // Checked again here: a registered agent may have connected while the probe was running.
+    if (agentUp || persistentAgentUp() || !helperDir) return;
+    log(`temporary helper starting automatically for ${host.username}@${host.address}:${host.port}`);
+    startHelper();
+  };
 
   const startHelper = () => {
     if (!sftp || closed || helper) return;
@@ -884,6 +905,14 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
         agentWatch = makePortWatch();
         send({ t: 'status', s: 'ready' });
         if (helperDir) send({ t: 'helper-status', s: 'available' });
+        if (helperDir && host.filesAutoHelper === true) {
+          // Decide from what is actually connected: a registered agent is known now, a
+          // loopback agent only once the probe has said hello or failed.
+          autoHelperArmed = true;
+          if (persistentAgentUp()) decideAutoHelper(true);
+          else if (agentWatch) agentWatch.probe();
+          else decideAutoHelper(false);
+        }
         log(`files session opened: ${host.username}@${host.address}:${host.port}`);
         // ssh2 drops its own error listener once the channel is ready, so without this a
         // fatal SFTP protocol error is an unhandled 'error' event and would crash the process.
@@ -1014,9 +1043,11 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
         agentWatch?.unwatch();
         break;
       case 'helper-start':
+        autoHelperDecided = true;
         startHelper();
         break;
       case 'helper-stop':
+        autoHelperDecided = true;
         stopHelper('Stopped from RemoteHub.');
         break;
       case 'get':
