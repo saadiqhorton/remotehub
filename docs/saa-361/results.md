@@ -5,7 +5,9 @@ Measured 2026-12-22. Limits were committed first, in [thresholds.md](thresholds.
 
 ## Verdict
 
-**Do not start a native-stream spike.** These numbers do not show a problem that guacd cannot fix.
+**Do not start a native-stream spike.** No breach that could be attributed to guacd survived the
+settings tried. The case with 3-4 desktops all playing video is still open: it breached, could not
+be attributed, and no setting was tried on it.
 
 | Threshold | Result |
 |---|---|
