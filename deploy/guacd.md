@@ -121,7 +121,7 @@ a `/ws/desktop` query value can change them.
 
 | guacd parameter | Default | Environment override |
 |---|---|---|
-| `encodings` | `tight copyrect hextile raw` | `REMOTEHUB_VNC_ENCODINGS` |
+| `encodings` | `tight zrle copyrect hextile raw` | `REMOTEHUB_VNC_ENCODINGS` |
 | `color-depth` | `24` | `REMOTEHUB_VNC_COLOR_DEPTH` |
 | `quality-level` | `3` (no effect, see below) | `REMOTEHUB_VNC_QUALITY` |
 | `compress-level` | `3` (no effect, see below) | `REMOTEHUB_VNC_COMPRESSION` |
@@ -132,8 +132,10 @@ An environment value wins over a value stored on the host (`vncEncodings`, `colo
 The settings API does not accept those four fields.
 
 **Why.** With guacd's own settings and RemoteHub's earlier ones (16-bit), p95 typing latency while
-a video played was 197 ms. With `tight`, `quality-level=3` and 24-bit it was 111-140 ms in three
-runs (SAA-361, TigerVNC only, one 2-core computer). guacd's own encoding list has no `tight`.
+a video played was 197 ms. With `tight copyrect hextile raw`, `quality-level=3` and 24-bit it was
+111-140 ms in three runs (SAA-361, TigerVNC only, one 2-core computer). Those `docs/saa-361`
+numbers were at an effective JPEG quality of 5, not 3 (see below). `zrle` was added to the list
+afterwards and latency was not measured again. guacd's own encoding list has no `tight`.
 
 **Picture quality.** With `tight`, the VNC server may send busy areas as JPEG, so photos and video
 are not pixel-exact. To go back to a list without JPEG, set `REMOTEHUB_VNC_ENCODINGS` to
@@ -142,16 +144,13 @@ are not pixel-exact. To go back to a list without JPEG, set `REMOTEHUB_VNC_ENCOD
 **`quality-level` and `compress-level` do not reach the VNC server** with this guacd build.
 libvncclient sends its encodings during `rfbInitClient()` with its own defaults (quality 5,
 compression 3), and guacd assigns the two values after that call returns. A capture of what guacd
-sent showed quality 5 with `quality-level=3`, and no change with both set to `9`. So the latency
-above was measured at JPEG quality 5. RemoteHub still sends the values, so a guacd that applies
-them would use them.
+sent showed quality 5 with `quality-level=3`, and no change with both set to `9`. RemoteHub still
+sends the values, so a guacd that applies them would use them.
 
 **VNC servers without `tight`.** The list order is a preference, and a server may always send `raw`
-([RFC 6143 §7.5.2](https://www.rfc-editor.org/rfc/rfc6143#section-7.5.2)). With `tight`
-removed from the list on the wire, TigerVNC used `hextile` and the session rendered. The list has
-no `zrle`, so a server that has `zrle` but no `tight` now uses `hextile` or `raw`, which send more
-data; on a slow network set `REMOTEHUB_VNC_ENCODINGS` to
-`tight zrle copyrect hextile raw` (not measured).
+([RFC 6143 §7.5.2](https://www.rfc-editor.org/rfc/rfc6143#section-7.5.2)). `zrle` comes after
+`tight`, so a server that has `zrle` but no `tight` can keep using it. With `tight` removed from
+the list on the wire, TigerVNC used `ZRLE` and the session rendered.
 
 **Sources.**
 

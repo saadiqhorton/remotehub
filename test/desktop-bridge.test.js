@@ -86,7 +86,7 @@ test('authenticated desktop: handshake uses server-held host params, relays fram
     assert.deepEqual(log[0], ['select', 'vnc']);
     assert.deepEqual(log[1], ['size', '800', '600', '96']);
     assert.deepEqual(log[2], ['audio', 'audio/L8', 'audio/L16'], 'handshake offers the sound formats the browser plays');
-    assert.deepEqual(log[5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', SECRET, 'tight copyrect hextile raw', '24', '3', '3', 'false'], 'VNC performance defaults ride the connect frame');
+    assert.deepEqual(log[5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', SECRET, 'tight zrle copyrect hextile raw', '24', '3', '3', 'false'], 'VNC performance defaults ride the connect frame');
     c.ws.send(encode('disconnect'));
     assert.equal((await c.closed).code, 1000);
     await new Promise((r) => setTimeout(r, 100));
@@ -97,7 +97,7 @@ test('authenticated desktop: handshake uses server-held host params, relays fram
     // A second connection must supply its own password; the first one was not kept.
     const again = connectWs(s.t, `?hostId=${s.host.id}`, s.client.cookie, s.t.origin, { password: '' });
     await again.until(() => again.instructions.some((i) => i[0] === 'ready'));
-    assert.deepEqual(s.fake.received[1][5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', '', 'tight copyrect hextile raw', '24', '3', '3', 'false'], 'no remembered password');
+    assert.deepEqual(s.fake.received[1][5], ['connect', 'VERSION_1_5_0', '10.9.8.7', '5909', '', 'tight zrle copyrect hextile raw', '24', '3', '3', 'false'], 'no remembered password');
     again.ws.close();
   } finally { await s.stop(); }
 });
@@ -395,7 +395,7 @@ test('vnc params: performance defaults are sent to guacd', () => {
   const params = connectionParameters({ address: '10.0.0.9' }, vnc, { password: 'p' });
   assert.equal(params.hostname, '10.0.0.9');
   // SAA-361: these three cut typing lag while video plays; guacd's own list has no tight.
-  assert.equal(params.encodings, 'tight copyrect hextile raw');
+  assert.equal(params.encodings, 'tight zrle copyrect hextile raw');
   assert.equal(params['quality-level'], '3');
   assert.equal(params['color-depth'], '24');
   assert.equal(params['compress-level'], '3');

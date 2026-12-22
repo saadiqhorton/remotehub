@@ -160,7 +160,7 @@ export async function rdpPreflight({ host, settings, savePin, probe = probeRdpCe
 // guacd VNC performance defaults (Apache Guacamole configuration reference,
 // https://guacamole.apache.org/doc/gug/configuring-guacamole.html#vnc), measured against
 // typing lag while video plays (SAA-361). guacd's own encoding list has no `tight`, so it
-// is named here; `raw` and `hextile` remain for VNC servers without it. With `tight` the
+// is named here; `zrle` stays for VNC servers without it. With `tight` the
 // server may send JPEG, so the picture is not lossless. At the pinned guacd build,
 // `quality-level` and `compress-level` are assigned after libvncclient has already sent its
 // encodings, so they do not reach the VNC server (see deploy/guacd.md).
@@ -168,7 +168,7 @@ export async function rdpPreflight({ host, settings, savePin, probe = probeRdpCe
 // Argument names are libguac-client-vnc's.
 export function vncParameters(settings = {}, overrides = {}) {
   const params = {
-    encodings: 'tight copyrect hextile raw', 'color-depth': '24', 'compress-level': '3',
+    encodings: 'tight zrle copyrect hextile raw', 'color-depth': '24', 'compress-level': '3',
     'quality-level': '3', 'enable-audio': 'false',
   };
   const assigned = (value) => value != null && value !== '';
