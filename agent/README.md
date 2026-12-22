@@ -231,6 +231,20 @@ themselves; DXGI then reports no separate pointer, and `omit` cannot remove it. 
 are always upright: DXGI hands out unrotated surfaces, and the agent turns them on the CPU.
 The pixel work is in `desktop/compose.rs` and is unit tested on every platform.
 
+Limits of this prototype, from Microsoft's documentation for
+[`DuplicateOutput`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput)
+and [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api):
+
+- The secure desktop (UAC prompt, lock screen) can only be captured by a LOCAL_SYSTEM
+  process. Grabs fail while it is up and recover afterwards.
+- The capture thread does not re-attach to a new input desktop (`SetThreadDesktop`), as
+  Microsoft's sample does.
+- On hybrid-graphics laptops, duplication can fail with `DXGI_ERROR_UNSUPPORTED` when the
+  process runs on the discrete GPU
+  ([known issue](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/error-when-dda-capable-app-is-against-gpu)).
+- By default only four processes in a session can duplicate at once. Protected content
+  arrives blacked out.
+
 `capabilities.desktop.nativeStream` stays **false** on every platform. guacd remains
 the primary Desktop path. The browser Auto selector is unchanged. Native streaming
 is not turned on for real sessions until later measurement work (SAA-361, SAA-362).
