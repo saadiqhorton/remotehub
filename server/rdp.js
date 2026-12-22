@@ -158,17 +158,24 @@ export async function rdpPreflight({ host, settings, savePin, probe = probeRdpCe
 }
 
 // guacd VNC performance defaults (Apache Guacamole configuration reference,
-// https://guacamole.apache.org/doc/gug/configuring-guacamole.html). Lower color depth and
-// compress-level cut the screen data guacd and the VNC server must encode/transfer,
-// which is the main driver of input-to-display lag on animated desktops (e.g. Hyprland).
+// https://guacamole.apache.org/doc/gug/configuring-guacamole.html#vnc), measured against
+// typing lag while video plays (SAA-361). guacd's own encoding list has no `tight`, so it
+// is named here; `zrle` stays for VNC servers without it. With `tight` the
+// server may send JPEG, so the picture is not lossless. At the pinned guacd build,
+// `quality-level` and `compress-level` are assigned after libvncclient has already sent its
+// encodings, so they do not reach the VNC server (see deploy/guacd.md).
 // Server-side only: settings/per-env values, never browser-supplied (SAA-352 model).
-// Argument names are libguac-client-vnc's (`color-depth`, `compress-level`, `enable-audio`).
+// Argument names are libguac-client-vnc's.
 export function vncParameters(settings = {}, overrides = {}) {
-  const params = { 'color-depth': '16', 'compress-level': '3', 'enable-audio': 'false' };
+  const params = {
+    encodings: 'tight zrle copyrect hextile raw', 'color-depth': '24', 'compress-level': '3',
+    'quality-level': '3', 'enable-audio': 'false',
+  };
   const assigned = (value) => value != null && value !== '';
+  if (assigned(settings.vncEncodings)) params.encodings = String(settings.vncEncodings);              // space-separated
   if (assigned(settings.colorDepth)) params['color-depth'] = String(settings.colorDepth);              // 8|16|24|32
   if (assigned(settings.vncCompression)) params['compress-level'] = String(settings.vncCompression); // 0-9
-  if (assigned(settings.vncQuality)) params['quality-level'] = String(settings.vncQuality);            // 0-9 lossy, off by default
+  if (assigned(settings.vncQuality)) params['quality-level'] = String(settings.vncQuality);            // 0-9 lossy
   for (const [k, v] of Object.entries(overrides)) if (assigned(v)) params[k] = String(v);
   return params;
 }

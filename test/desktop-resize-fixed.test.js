@@ -110,7 +110,7 @@ test('VNC with fixed=1: connect values are identical to VNC without it (no resiz
     assert.equal(fixed['resize-method'], undefined);
     assert.equal(fixed.hostname, '10.9.8.7');
     assert.equal(fixed.port, '5909');
-    assert.equal(fixed['color-depth'], '16');
+    assert.equal(fixed['color-depth'], '24');
     assert.equal(fixed['compress-level'], '3');
     assert.equal(fixed['enable-audio'], 'false');
   } finally { await s.stop(); }

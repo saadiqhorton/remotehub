@@ -114,6 +114,56 @@ The released `guacamole/guacd:1.5.5` image is no longer used. RemoteHub relies o
 FreeRDP 3 behaviour from this build. Moving to another commit or release means repeating
 the SAA-304 real run (RDP frames, pin accepted, changed certificate refused).
 
+## VNC (SAA-361)
+
+RemoteHub sends these VNC parameters to guacd. They are server-side only; neither the browser nor
+a `/ws/desktop` query value can change them.
+
+| guacd parameter | Default | Environment override |
+|---|---|---|
+| `encodings` | `tight zrle copyrect hextile raw` | `REMOTEHUB_VNC_ENCODINGS` |
+| `color-depth` | `24` | `REMOTEHUB_VNC_COLOR_DEPTH` |
+| `quality-level` | `3` (no effect, see below) | `REMOTEHUB_VNC_QUALITY` |
+| `compress-level` | `3` (no effect, see below) | `REMOTEHUB_VNC_COMPRESSION` |
+| `enable-audio` | `false` | none |
+
+An environment value wins over a value stored on the host (`vncEncodings`, `colorDepth`,
+`vncQuality`, `vncCompression` under `desktop` in the data file), which wins over the default.
+The settings API does not accept those four fields.
+
+**Why.** With guacd's own settings and RemoteHub's earlier ones (16-bit), p95 typing latency while
+a video played was 197 ms. With `tight copyrect hextile raw`, `quality-level=3` and 24-bit it was
+111-140 ms in three runs (SAA-361, TigerVNC only, one 2-core computer). Those `docs/saa-361`
+numbers were at an effective JPEG quality of 5, not 3 (see below). `zrle` was added to the list
+afterwards and latency was not measured again. guacd's own encoding list has no `tight`.
+
+**Picture quality.** With `tight`, the VNC server may send busy areas as JPEG, so photos and video
+are not pixel-exact. To go back to a list without JPEG, set `REMOTEHUB_VNC_ENCODINGS` to
+`zrle ultra copyrect hextile zlib corre rre raw`.
+
+**`quality-level` and `compress-level` do not reach the VNC server** with this guacd build.
+libvncclient sends its encodings during `rfbInitClient()` with its own defaults (quality 5,
+compression 3), and guacd assigns the two values after that call returns. A capture of what guacd
+sent showed quality 5 with `quality-level=3`, and no change with both set to `9`. RemoteHub still
+sends the values, so a guacd that applies them would use them.
+
+**VNC servers without `tight`.** The list order is a preference, and a server may always send `raw`
+([RFC 6143 §7.5.2](https://www.rfc-editor.org/rfc/rfc6143#section-7.5.2)). `zrle` comes after
+`tight`, so a server that has `zrle` but no `tight` can keep using it. With `tight` removed from
+the list on the wire, TigerVNC used `ZRLE` and the session rendered.
+
+**Sources.**
+
+- [Guacamole manual, VNC](https://guacamole.apache.org/doc/gug/configuring-guacamole.html#vnc):
+  `encodings`, `color-depth`, `compress-level` (with `tight` or `zlib`), `quality-level` (with `tight`).
+- guacd `ecca029b`: [`settings.c`](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/vnc/settings.c#L553) (default encoding list),
+  [`vnc.c` L342](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/vnc/vnc.c#L342) (`encodings` applied before connecting),
+  [`vnc.c` L728-732](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/vnc/vnc.c#L728) (levels assigned after connecting),
+  [`display.c`](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/vnc/display.c#L324) (`color-depth` 24 is 32 bits per pixel).
+- libvncclient 0.9.15, the version in the built image (the guacamole-server Dockerfile does not pin
+  it): [`vncviewer.c`](https://github.com/LibVNC/libvncserver/blob/LibVNCServer-0.9.15/src/libvncclient/vncviewer.c#L241) (defaults, and `SetFormatAndEncodings` at L399),
+  [`rfbclient.c`](https://github.com/LibVNC/libvncserver/blob/LibVNCServer-0.9.15/src/libvncclient/rfbclient.c#L1248) (encodings and level pseudo-encodings).
+
 ## RDP (SAA-304)
 
 Configure a host's RDP desktop with `PUT /api/hosts/:id/desktop`:

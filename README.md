@@ -79,23 +79,23 @@ do not need Docker. One-command guacd installation for this path is tracked sepa
 
 ### VNC desktop performance
 
-VNC desktop sessions ship tuned for responsiveness on animated desktops (e.g. compositors like
-Hyprland): guacd is told to use 16-bit color, compression level 3, and no VNC audio
-([Apache Guacamole configuration reference](https://guacamole.apache.org/doc/gug/configuring-guacamole.html)).
-To tune or restore previous behavior, set these server-side environment variables on the
-`remotehub` service (values are server-side only, never exposed to the browser):
+VNC desktop sessions ship tuned to keep typing responsive while something moves on the remote
+screen, such as a video: guacd is told to use the `tight` encoding, 24-bit color and no VNC audio.
+The tradeoff is picture quality: with `tight` the VNC server may send parts of the screen as JPEG,
+so photos and video are not pixel-exact. To change this, set these server-side environment
+variables on the `remotehub` service (never exposed to the browser):
 
 ```yaml
 services:
   remotehub:
     environment:
-      REMOTEHUB_VNC_COLOR_DEPTH: "24"   # 8|16|24|32; 24 restores full color, 8 is fastest
-      REMOTEHUB_VNC_COMPRESSION: "0"    # 0-9; 0 disables compression
-      REMOTEHUB_VNC_QUALITY: "5"        # 0-9 lossy JPEG; unset keeps lossless-only
+      REMOTEHUB_VNC_ENCODINGS: "zrle ultra copyrect hextile zlib corre rre raw"   # guacd's own list: no tight, so no JPEG
+      REMOTEHUB_VNC_COLOR_DEPTH: "16"   # 8|16|24|32; default 24
 ```
 
-Then `docker compose up -d` to apply. Lower values reduce the screen data guacd and the VNC
-server must encode and send, which is the main driver of input-to-display lag.
+Then `docker compose up -d` to apply. `REMOTEHUB_VNC_COMPRESSION` and `REMOTEHUB_VNC_QUALITY`
+are passed to guacd but, with the pinned guacd build, do not reach the VNC server. Details and
+sources: [deploy/guacd.md](deploy/guacd.md#vnc-saa-361).
 
 ## Behind a reverse proxy
 
