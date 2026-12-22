@@ -4,7 +4,8 @@ import { DESKTOP_CLOSE, createWebSocketTunnel } from './desktop-tunnel.js';
 import { api } from './api.js';
 import { fetchVncExplanation } from './vnc-check.js';
 import { createBackendChooser, describeSelection, missingServiceExplanation } from './desktop-backends.js'; // SAA-306
-import { selectDesktopBackend } from './desktop-auto.js';
+import { chosenBackend, selectDesktopBackend } from './desktop-auto.js';
+import { NativeStreamView } from './desktop-stream.js'; // SAA-311: RemoteHub stream (the computer's own screen)
 import { readSoundOn, saveSoundOn } from './desktop-sound-pref.js'; // remote sound on/off, per browser
 import { DesktopAudio } from './desktop-audio.js';
 import { AgentSoundChannel } from './desktop-sound-channel.js';
@@ -127,6 +128,8 @@ export class DesktopSession {
     onSetUpAgent = null,
     // The computer's own sound via its RemoteHub agent (server/desktop-sound.js).
     createSoundChannel = (options) => new AgentSoundChannel(options),
+    // SAA-311: the RemoteHub stream view (desktop-stream.js), used only when it is the chosen backend.
+    createStreamView = (options) => new NativeStreamView(options),
   }) {
     this.id = `desktop-${++nextDesktopId}`;
     this.pageTraceId = PAGE_TRACE_ID; // shared by every desktop session created in this page
@@ -167,7 +170,8 @@ export class DesktopSession {
     this.display = null;
     this.mouse = null;
     this.keyboard = null;
-    Object.assign(this, { onChange, onClose, onConnectionLost, createTunnel, clipboard, resetCertPin, setPreference, discover, onSetUpAgent, createSoundChannel });
+    Object.assign(this, { onChange, onClose, onConnectionLost, createTunnel, clipboard, resetCertPin, setPreference, discover, onSetUpAgent, createSoundChannel, createStreamView });
+    this.stream = null; // SAA-311: the RemoteHub stream view while that backend is in use
     this.backendArea = el('div', { class: 'desktop-backend-area' }); // SAA-306
     this.tunnel = null;
     this.disposed = false;
@@ -235,8 +239,11 @@ export class DesktopSession {
   }
 
   get isRdp() { return this.host?.desktop?.protocol === 'rdp'; }
+  // SAA-311: true when the backend chosen for this host (desktop-auto.js) is the RemoteHub stream.
+  usesNative() { return this.host ? chosenBackend(this.host).backend === 'nativeStream' : false; }
   get label() { return `${this.host.name} · Desktop`; }
   get endpoint() {
+    if (this.usesNative()) return `${this.host.address} (RemoteHub stream)`;
     const d = this.host.desktop;
     return d ? `${d.protocol}://${this.host.address}:${d.port}` : `${this.host.username}@${this.host.address}${this.host.port === 22 ? '' : `:${this.host.port}`}`;
   }
@@ -280,7 +287,7 @@ export class DesktopSession {
   hide() { this.pane.classList.remove('active'); this.canvasFocused = false; this.inputCapture.exit(); }
   focus() {
     if (!this.pane.classList.contains('active')) return;
-    if (this.state === 'ready') { this.canvas.focus(); this.canvasFocused = true; }
+    if (this.state === 'ready') { (this.stream ? this.stream.focus() : this.canvas.focus()); this.canvasFocused = true; }
     else if (this.state === 'authentication') this.argvInputs.values().next().value?.focus();
     else this.pane.focus();
   }
@@ -349,6 +356,7 @@ export class DesktopSession {
     this.autoReconnecting = false;
     // A drop reconnects on its own only once this chain has shown the desktop.
     this.wasLive = false;
+    if (this.usesNative()) return this.connectNative(); // SAA-311
     const typed = this.isRdp ? '' : (this.connectPassword.value || '');
     if (typed) this.#heldPassword = typed;
     this.openTunnel('user');
@@ -455,6 +463,38 @@ export class DesktopSession {
     }
   }
 
+  // ── RemoteHub stream (SAA-311) ────────────────────────────────
+  // The computer's own screen via its RemoteHub agent (desktop-stream.js). It has no guacd
+  // tunnel, so no password, no remote resize and no RDP fallback: the picture is scaled by CSS
+  // and each state the view reports becomes the desktop's state.
+  connectNative() {
+    this.closeStream();
+    this.inputCapture.exit();
+    this.releaseInput();
+    const stream = this.createStreamView({
+      hostId: this.host.id,
+      label: `Remote desktop of ${this.host.name}`,
+      onStatus: (status) => this.onStreamStatus(stream, status),
+    });
+    this.stream = stream;
+    this.canvas.classList.add('desktop-display-stream');
+    this.canvas.replaceChildren(stream.element);
+    stream.start();
+  }
+
+  onStreamStatus(stream, { state, reason, message }) {
+    if (this.stream !== stream || this.disposed) return;
+    const mapped = { connecting: 'connecting', waiting: 'connecting', loading: 'connecting', ready: 'ready', unavailable: 'unavailable', disconnected: 'disconnected' }[state] ?? 'failed';
+    this.setState(mapped, `stream-${reason}`, message);
+  }
+
+  closeStream() {
+    const stream = this.stream;
+    this.stream = null;
+    stream?.close();
+    if (stream) { this.canvas.replaceChildren(); this.canvas.classList.remove('desktop-display-stream'); }
+  }
+
   observeInstruction(opcode, args) {
     if (opcode === 'size' && args[0] === '0') {
       const activeTunnel = this.tunnel;
@@ -531,6 +571,11 @@ export class DesktopSession {
 
   disconnect({ silent = false } = {}) {
     this.inputCapture.exit();
+    if (this.stream) { // SAA-311: the RemoteHub stream has no tunnel; closing it releases every held key
+      this.closeStream();
+      if (!silent) this.setState('disconnected', 'user', 'You disconnected from the desktop.');
+      return;
+    }
     const tunnel = this.tunnel;
     // Offline wait clears the countdown timer already, so cancelReconnect() is false there;
     // still leave connecting/waiting-network (and any other auto-reconnect) for Disconnect.
@@ -1002,6 +1047,7 @@ export class DesktopSession {
   }
 
   releaseInput() {
+    this.stream?.releaseAll(); // SAA-311: nothing stays held on the computer
     this.cancelPendingPaste();
     if (this.state === 'ready') this.mouse?.reset?.();
     this.resettingInput = true;
@@ -1173,7 +1219,7 @@ export class DesktopSession {
     if (button) button.textContent = this.state === 'idle' ? 'Connect' : 'Reconnect';
     this.disconnectButton.hidden = !LIVE.has(this.state);
     this.trustCertButton.hidden = this.reason !== 'cert-changed';
-    this.connectPassword.hidden = this.isRdp; // RDP: guacd prompt only; follows the protocol if the choice changes (SAA-306)
+    this.connectPassword.hidden = this.isRdp || this.usesNative(); // RDP: guacd prompt only; follows the protocol if the choice changes (SAA-306). SAA-311: no password for the RemoteHub stream
     this.renderCapture();
     this.renderBackends?.(); // SAA-306
   }

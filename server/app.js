@@ -18,7 +18,7 @@ import {
 import { ValidationError, validateHost, validateOwnerPassword } from './validate.js';
 import { attachTerminal } from './ssh-bridge.js';
 import { attachFiles } from './sftp-bridge.js';
-import { DESKTOP_PREFERENCES, NATIVE_NOT_YET, NO_TLS_RDP, capabilitiesWithDesktop, createProtocolSupport, hostDesktopBackends, restrictToDiscovery, selectDesktopBackend, selectDesktopProtocol } from './desktop-protocols.js';
+import { DESKTOP_PREFERENCES, NO_TLS_RDP, capabilitiesWithDesktop, createProtocolSupport, hostDesktopBackends, restrictToDiscovery, selectDesktopBackend, selectDesktopProtocol } from './desktop-protocols.js';
 import { DISCOVERY_DEFAULT_PORTS, createDiscoveryLimiter, discoverDesktopBackends } from './desktop-discovery.js';
 import { explainVncFailure, probeVnc } from './vnc.js';
 import { AGENT_CLOSE, publicAgentStatus, redactSecrets } from './agent-auth.js';
@@ -26,6 +26,7 @@ import { AgentRegistry } from './agent-registry.js';
 import { INSTALL_STATUS, agentServerUrl, installAgent, reachableFrom } from './agent-install.js';
 import { HelperError } from './helper-deploy.js';
 import { SOUND_CLOSE, SoundHub } from './desktop-sound.js';
+import { SCREEN_CLOSE, ScreenHub } from './desktop-screen.js';
 import { HostStatus } from './host-status.js';
 import { withLiveAgent } from './capabilities.js';
 import { createGuacdHealth, publicDesktopHealth } from './guacd.js';
@@ -122,7 +123,9 @@ export async function createServer(config, { log = console.log } = {}) {
   const registry = new AgentRegistry();
   const soundSockets = new Set();
   const sound = new SoundHub({ registry, log });
+  const screenSockets = new Set();
   const hostStatus = new HostStatus();
+  const screen = new ScreenHub({ registry, hostStatus, log });
   const guacd = createGuacdHealth(config.guacd ?? { enabled: false });
   // SAA-305: which desktop protocols guacd can actually serve (vnc/rdp plugin present).
   const protocolSupport = config.protocolSupport ?? createProtocolSupport(config.guacd ?? { enabled: false });
@@ -181,6 +184,7 @@ export async function createServer(config, { log = console.log } = {}) {
     for (const ws of [...terminals, ...filesSessions]) if (ws.sessionToken === token) ws.close(4001, 'Logged out');
     for (const ws of desktops) if (ws.sessionToken === token) ws.bridge?.close(DESKTOP_CLOSE.AUTH, 'Logged out');
     for (const ws of soundSockets) if (ws.sessionToken === token) ws.close(SOUND_CLOSE.AUTH, 'Logged out');
+    for (const ws of screenSockets) if (ws.sessionToken === token) ws.close(SCREEN_CLOSE.AUTH, 'Logged out');
   };
 
   const cookieOptions = (req) => ({
@@ -461,6 +465,16 @@ export async function createServer(config, { log = console.log } = {}) {
 
   // SAA-302: desktop settings live only on the server. The browser later picks a host by
   // id; it can never choose the address, port, protocol or guacd parameters itself.
+  // SAA-311: RemoteHub stream needs no guacd settings (no port, protocol or password), so choosing
+  // it saves only the owner's preference. Refused unless the host's agent reports it right now.
+  const saveNativePreference = async (res, host, preference) => {
+    const native = viewHost(host).desktopBackends.find((b) => b.backend === 'nativeStream');
+    if (!native?.selectable) return res.status(400).json({ error: native?.reason || 'RemoteHub stream needs the RemoteHub agent on this computer.' });
+    const updated = await store.saveDesktopChoice(host.id, { desktop: host.desktop ?? null, capabilities: host.capabilities, preference });
+    log(`desktop settings saved host=${host.id} preference=${preference}`);
+    res.json({ host: viewHost(updated) });
+  };
+
   api.put('/hosts/:id/desktop', async (req, res) => {
     const host = store.getHost(req.params.id);
     if (!host) return res.status(404).json({ error: 'Computer not found.' });
@@ -480,10 +494,13 @@ export async function createServer(config, { log = console.log } = {}) {
       return res.status(400).json({ error: 'A confirmation only works when choosing a desktop connection.' });
     }
     if (preference !== undefined) {
-      if (!DESKTOP_PREFERENCES.includes(preference)) return res.status(400).json({ error: 'Desktop connection must be Auto, RDP or VNC.' });
-      if (preference === 'nativeStream') return res.status(400).json({ error: NATIVE_NOT_YET });
+      if (!DESKTOP_PREFERENCES.includes(preference)) return res.status(400).json({ error: 'Desktop connection must be Auto, RemoteHub stream, RDP or VNC.' });
       if (body.protocol !== undefined && String(body.protocol).toLowerCase() !== preference) {
         return res.status(400).json({ error: 'The chosen desktop connection and the requested type don\'t match.' });
+      }
+      if (preference === 'nativeStream') {
+        if (confirm !== undefined) return res.status(400).json({ error: 'A confirmation only works for RDP or VNC.' });
+        return saveNativePreference(res, host, preference);
       }
       if (!body.protocol) {
         // Preference-only save (the Desktop first click / chooser). Same route, same owner
@@ -509,6 +526,7 @@ export async function createServer(config, { log = console.log } = {}) {
           const needsConfirm = picked.needsConfirm ? { ...picked.needsConfirm, address: host.address } : undefined;
           return res.status(400).json({ error: picked.reason, reasons: picked.reasons, helper: picked.helper, ...(needsConfirm ? { needsConfirm } : {}) });
         }
+        if (picked.backend === 'nativeStream') return saveNativePreference(res, host, preference);
         body.protocol = picked.backend;
         const found = host.desktopDiscovery[picked.backend];
         if (Number.isInteger(found.port)) body.port = found.port;
@@ -626,7 +644,7 @@ export async function createServer(config, { log = console.log } = {}) {
         ws.on('pong', () => { ws.isAlive = true; });
         agents.add(ws);
         ws.on('close', () => agents.delete(ws));
-        attachAgent(ws, { store, registry, log, limiter: agentLimiter, clientIp: req.socket.remoteAddress, hostStatus, sound });
+        attachAgent(ws, { store, registry, log, limiter: agentLimiter, clientIp: req.socket.remoteAddress, hostStatus, sound, screen });
       });
       return;
     }
@@ -649,6 +667,31 @@ export async function createServer(config, { log = console.log } = {}) {
         soundSockets.add(ws);
         ws.on('close', () => soundSockets.delete(ws));
         sound.attach(ws, host.id);
+      });
+      return;
+    }
+
+    // RemoteHub stream from the computer's RemoteHub agent (server/desktop-screen.js, SAA-311).
+    if (pathname === '/ws/desktop-screen') {
+      const originOk = originAllowed(req.headers.origin, { ...req.headers, effectiveHost: requestHost(req) }, config.allowedOrigins);
+      if (screenSockets.size >= (config.maxDesktops ?? 8)) return reject(503, 'Service Unavailable');
+      socket.removeListener('error', onSocketError);
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        // Refusals happen after the upgrade so the tab sees the close code.
+        if (!originOk) return ws.close(SCREEN_CLOSE.ORIGIN, 'This page’s address isn’t allowed.');
+        const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+        if (!store.owner || !sessions.touch(token)) return ws.close(SCREEN_CLOSE.AUTH, 'Log in again.');
+        const host = store.getHost(String(new URL(req.url, 'http://localhost').searchParams.get('hostId') ?? ''));
+        if (!host) return ws.close(SCREEN_CLOSE.UNKNOWN_HOST, 'That computer no longer exists.');
+        // The stream exists only through the computer's agent, so the host needs a registered one.
+        // Whether it is streaming right now is checked by ScreenHub, which says so to the tab.
+        if (!publicAgentStatus(host).registered) return ws.close(SCREEN_CLOSE.NOT_SET_UP, 'Set up the RemoteHub agent on this computer first.');
+        ws.sessionToken = token;
+        ws.isAlive = true;
+        ws.on('pong', () => { ws.isAlive = true; });
+        screenSockets.add(ws);
+        ws.on('close', () => screenSockets.delete(ws));
+        screen.attach(ws, host.id);
       });
       return;
     }
@@ -714,7 +757,7 @@ export async function createServer(config, { log = console.log } = {}) {
 
   // Reverse proxies drop idle WebSockets (nginx defaults to 60s), so ping well inside that window.
   const heartbeat = setInterval(() => {
-    for (const ws of [...terminals, ...filesSessions, ...agents, ...desktops, ...soundSockets]) {
+    for (const ws of [...terminals, ...filesSessions, ...agents, ...desktops, ...soundSockets, ...screenSockets]) {
       if (!ws.isAlive) {
         ws.terminate();
         continue;
@@ -746,6 +789,7 @@ export async function createServer(config, { log = console.log } = {}) {
     closeDesktops() {
       for (const ws of desktops) ws.bridge ? ws.bridge.close(1001, 'Server shutting down') : ws.close(1001, 'Server shutting down');
       for (const ws of soundSockets) ws.close(1001, 'Server shutting down');
+      for (const ws of screenSockets) ws.close(1001, 'Server shutting down');
     },
     closeAgents() {
       registry.closeAll(1001, 'Server shutting down');

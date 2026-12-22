@@ -69,11 +69,11 @@ export function capabilitiesWithDesktop(capabilities, protocol, previousProtocol
 }
 
 // ── SAA-306: backend list + Auto/preference selection ─────────────────────────────
-// Fixed order RDP > VNC (native stream listed, not selectable until SAA-311). See
+// Fixed order RDP > VNC > RemoteHub stream (SAA-311). See
 // public/js/desktop-auto.js and deploy/guacd.md "Desktop backend discovery and Auto".
-import { DESKTOP_PREFERENCES, NATIVE_NOT_YET, NO_TLS_RDP, desktopBackends, restrictToDiscovery, selectDesktopBackend } from '../public/js/desktop-auto.js';
+import { DESKTOP_PREFERENCES, NATIVE_NOTE, NO_TLS_RDP, chosenBackend, desktopBackends, restrictToDiscovery, selectDesktopBackend } from '../public/js/desktop-auto.js';
 
-export { DESKTOP_PREFERENCES, NATIVE_NOT_YET, NO_TLS_RDP, restrictToDiscovery, selectDesktopBackend };
+export { DESKTOP_PREFERENCES, NATIVE_NOTE, NO_TLS_RDP, chosenBackend, restrictToDiscovery, selectDesktopBackend };
 
 /** Backends for a host view: discovery + (effective) capabilities + guacd plugin support. */
 export function hostDesktopBackends(host, supported = {}, { guacdEnabled = true } = {}) {

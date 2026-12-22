@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DESKTOP_BACKEND_ORDER, NATIVE_NOT_YET, NOT_CHECKED, desktopBackends, selectDesktopBackend } from '../public/js/desktop-auto.js';
+import { DESKTOP_BACKEND_ORDER, NOT_CHECKED, chosenBackend, desktopBackends, selectDesktopBackend } from '../public/js/desktop-auto.js';
 
-/** SAA-306: Auto selection. Fixed order RDP > VNC; native listed but not selectable. */
+/** SAA-306: Auto selection. Fixed order RDP > VNC > RemoteHub stream (SAA-311). */
 
 const up = { available: true };
 // Order/availability tests model backends found on ports the owner saved (confirmed);
@@ -16,24 +16,37 @@ test('documented order and every availability combination', () => {
   for (const rdp of [true, false]) for (const vnc of [true, false]) for (const native of [true, false]) {
     const b = confirmedBackends({ discovery: { rdp: rdp ? up : down('no rdp'), vnc: vnc ? up : down('no vnc') }, capabilities: { desktop: { nativeStream: native } } });
     const pick = selectDesktopBackend(b, 'auto');
-    const want = rdp ? 'rdp' : vnc ? 'vnc' : null;
+    // The RemoteHub stream is the fallback: Auto reaches it only after RDP and VNC.
+    const want = rdp ? 'rdp' : vnc ? 'vnc' : native ? 'nativeStream' : null;
     assert.equal(pick.backend, want, JSON.stringify({ rdp, vnc, native }));
     if (!want) {
       assert.equal(pick.reasons.rdp, 'no rdp');
       assert.equal(pick.reasons.vnc, 'no vnc');
-      assert.equal(pick.helper, !native, 'agent/helper path offered only when no agent reports native');
+      assert.equal(pick.helper, true, 'agent/helper path offered when nothing works');
     } else assert.equal(pick.auto, true);
   }
 });
 
-test('native stream: listed when an agent reports it, never selectable (SAA-311)', () => {
+test('RemoteHub stream: selectable only while an agent reports it (SAA-311)', () => {
   const b = confirmedBackends({ capabilities: { desktop: { nativeStream: true } } });
   const native = b.find((x) => x.backend === 'nativeStream');
-  assert.deepEqual([native.available, native.selectable, native.reason], [true, false, NATIVE_NOT_YET]);
-  assert.equal(selectDesktopBackend(b, 'auto').backend, null);
-  const explicit = selectDesktopBackend(b, 'nativeStream');
-  assert.equal(explicit.backend, null);
-  assert.match(explicit.reason, /own desktop streaming isn't available yet/);
+  assert.deepEqual([native.available, native.selectable, native.reason], [true, true, '']);
+  assert.equal(selectDesktopBackend(b, 'auto').backend, 'nativeStream');
+  assert.deepEqual(selectDesktopBackend(b, 'nativeStream'), { backend: 'nativeStream', auto: false });
+  const absent = confirmedBackends({}).find((x) => x.backend === 'nativeStream');
+  assert.deepEqual([absent.available, absent.selectable], [false, false]);
+  assert.equal(absent.reason, 'Needs the RemoteHub agent installed on this computer.');
+  assert.equal(selectDesktopBackend(confirmedBackends({}), 'nativeStream').backend, null);
+});
+
+test('chosenBackend: the same answer for the server and the browser, discovery restriction included', () => {
+  const host = { desktopBackends: confirmedBackends({ discovery: { rdp: up }, capabilities: { desktop: { nativeStream: true } } }), desktopDiscovery: { rdp: { available: true, port: 3389 } }, desktopPreference: 'auto' };
+  assert.equal(chosenBackend(host).backend, 'rdp');
+  assert.equal(chosenBackend({ ...host, desktopPreference: 'nativeStream' }).backend, 'nativeStream');
+  // A configured RDP the last discovery did not find is not selectable, so Auto falls to the stream.
+  const configured = { desktopBackends: confirmedBackends({ capabilities: { desktop: { rdp: true, nativeStream: true } } }), desktopDiscovery: {}, desktopPreference: 'auto' };
+  assert.equal(chosenBackend(configured).backend, 'nativeStream');
+  assert.equal(chosenBackend({}).backend, null);
 });
 
 test('explicit choice wins when available, fails with a reason otherwise; unknown preference = auto', () => {
