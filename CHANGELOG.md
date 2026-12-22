@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Agent**: a `hello` without `params.protocol` is now refused. A deleted watched folder no longer
+  holds one of the 32 watch slots. Update and restart agents to get both.
+
 - **Desktop (VNC)**: typing lags less while video plays. VNC sessions now ask for the `tight`
   encoding and 24-bit color (was 16-bit). The picture tradeoff: photos and video may be sent as
   JPEG and are no longer pixel-exact. `REMOTEHUB_VNC_ENCODINGS` overrides the list. See

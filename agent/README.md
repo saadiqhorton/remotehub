@@ -150,14 +150,14 @@ operation passes one executable and argv, and anything else is rejected with `un
 
 | `op` | Params | Result |
 | --- | --- | --- |
-| `hello` | optional `{"protocol": N}` | `{"event":"authenticated","protocol":1,"mode":"..."}`, or `protocol_mismatch` if `N` differs |
+| `hello` | required `{"protocol": N}` inside `params`; a `protocol` at the top level of the request, or a missing `params.protocol`, is `invalid_params` | `{"event":"authenticated","protocol":1,"mode":"..."}`, or `protocol_mismatch` if `N` differs |
 | `ping` | — | `{"pong":true,"mode":"..."}` |
 | `heartbeat` | — | `{"alive":true}` |
 | `info` | — | OS, family, architecture, hostname, CPU count, version, mode |
 | `capabilities` | — | The versioned host capability model |
 | `fs.list` | `{"path":"...","cursor":"...","limit":N}`; path, cursor, and limit may be omitted | A name-sorted page with `entries`, `hasMore`, and `nextCursor`; default 100 entries, maximum 256 |
 | `exec.run` | `{"executable":"...","args":[...],"stdin":"...","timeoutMs":N}` | Bounded exit status and stdout/stderr; advertised only on Windows builds with Job Object termination |
-| `watchDirectory` | `{"path": "..."}` | `{"watchId":N,"path":"<absolute>"}`; non-recursive, confined to `--root` (`io_error` otherwise), at most 32 per connection (`limit_exceeded`) |
+| `watchDirectory` | `{"path": "..."}` | `{"watchId":N,"path":"<absolute>"}`; non-recursive, confined to `--root` (`io_error` otherwise), at most 32 per connection (`limit_exceeded`); a watch that ends as `unavailable` (its folder was removed or moved) stops counting toward that limit, and a later `unwatchDirectory` for it is `unknown_watch` |
 | `unwatchDirectory` | `{"watchId": N}` | `{"watchId":N,"stopped":true}`; `unknown_watch` if this connection has no such watch |
 | `shutdownTemporary` | — | Stops a temporary helper; `wrong_mode` on a persistent service |
 | `shutdown` | — | Acknowledges, then stops the agent (any mode) |
