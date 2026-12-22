@@ -204,10 +204,12 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
     eprintln!("{}: connecting outbound to {} as host {host_id}", config::AGENT_NAME, server.display());
 
     let mut delay = 1u64;
+    let mut untrusted = UntrustedCertificate::default();
     loop {
         match connect_outbound(config, &server, capabilities.clone()) {
             Ok(Outcome::Shutdown) => return ExitCode::SUCCESS,
             Ok(Outcome::Disconnected) => {
+                untrusted.reset();
                 eprintln!("{}: disconnected; reconnecting in {delay}s", config::AGENT_NAME);
                 delay = 1;
             }
@@ -219,6 +221,17 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
                 return ExitCode::from(1);
             }
             Err(OutboundError::Io(error)) => {
+                // SAA-331: a certificate with no trusted issuer is a settings problem (usually a missing
+                // --tls-ca), so after a bounded number of tries the agent stops with exit status 2, which
+                // the systemd unit does not restart (RestartPreventExitStatus=1 2). Network errors never count.
+                if untrusted.record(&error) {
+                    eprintln!(
+                        "{}: {error}; the server's certificate is still not trusted after {UNTRUSTED_CERTIFICATE_ATTEMPTS} attempts. \
+                         Pass --tls-ca with the certificate authority that signed it, then start the agent again.",
+                        config::AGENT_NAME
+                    );
+                    return ExitCode::from(2);
+                }
                 eprintln!("{}: {error}; retrying in {delay}s", config::AGENT_NAME);
             }
         }
@@ -230,6 +243,33 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
 enum OutboundError {
     Fatal(AuthFailure),
     Io(io::Error),
+}
+
+/// Consecutive connection attempts refused because the server's certificate has no trusted issuer
+/// before the outbound agent gives up (SAA-331).
+const UNTRUSTED_CERTIFICATE_ATTEMPTS: u32 = 10;
+
+/// Counts consecutive attempts refused for an untrusted certificate. Any other outcome starts the
+/// count again, so only an unbroken run of trust failures stops the agent.
+#[derive(Debug, Default)]
+struct UntrustedCertificate {
+    consecutive: u32,
+}
+
+impl UntrustedCertificate {
+    /// Record one failed attempt. Returns true once the agent should stop retrying.
+    fn record(&mut self, error: &io::Error) -> bool {
+        if websocket::is_untrusted_issuer(error) {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.consecutive = 0;
+        }
+        self.consecutive >= UNTRUSTED_CERTIFICATE_ATTEMPTS
+    }
+
+    fn reset(&mut self) {
+        self.consecutive = 0;
+    }
 }
 
 fn connect_outbound(config: &Config, server: &ServerUrl, capabilities: Capabilities) -> Result<Outcome, OutboundError> {
@@ -462,6 +502,12 @@ impl<'a> Session<'a> {
             if !authorized {
                 if !self.presents_token(&request) {
                     return self.refuse(transport, request.id.clone());
+                }
+                // A right token on a malformed hello (SAA-332) is answered but does
+                // not authorize the connection: the handshake must be well-formed.
+                if let Err(error) = ClientMessage::parse(&request) {
+                    transport.write_message(&Response::failure(request.id.clone(), error.code(), error.to_string()).to_value())?;
+                    continue;
                 }
                 authorized = true;
                 if let Some(flag) = &self.authenticated {
@@ -794,7 +840,7 @@ impl<'a> Session<'a> {
 
     fn handle(&self, id: Value, message: &ClientMessage) -> Response {
         match message {
-            ClientMessage::Hello { protocol: Some(peer) } if *peer != protocol::PROTOCOL_VERSION => Response::failure(
+            ClientMessage::Hello { protocol: peer } if *peer != protocol::PROTOCOL_VERSION => Response::failure(
                 id,
                 code::PROTOCOL_MISMATCH,
                 format!("peer speaks protocol {peer}, agent speaks {}", protocol::PROTOCOL_VERSION),
@@ -922,7 +968,24 @@ impl Watches {
         Watches { next_id: 1, live: HashMap::new(), active, sink: Some(sink), forwarder: Some(forwarder) }
     }
 
+    /// Drop watches that ended on their own (the directory was removed or moved
+    /// away). The forwarder takes an id out of `active` just before it sends that
+    /// watch's `unavailable` frame, so a watch missing from `active` has already
+    /// told the client it is gone; it must not keep using one of the slots.
+    fn release_ended(&mut self) {
+        let ended: Vec<u64> = {
+            let active = lock(&self.active);
+            self.live.keys().filter(|watch_id| !active.contains(watch_id)).copied().collect()
+        };
+        for watch_id in ended {
+            if let Some(watch) = self.live.remove(&watch_id) {
+                watch.stop();
+            }
+        }
+    }
+
     fn watch(&mut self, id: Value, root: &Path, requested: &str) -> Response {
+        self.release_ended();
         if self.live.len() >= MAX_WATCHES_PER_CONNECTION {
             return Response::failure(id, code::LIMIT_EXCEEDED, format!("at most {MAX_WATCHES_PER_CONNECTION} watches per connection"));
         }
@@ -950,6 +1013,8 @@ impl Watches {
     }
 
     fn unwatch(&mut self, id: Value, watch_id: u64) -> Response {
+        // A watch that already ended as unavailable is gone: answer unknown_watch.
+        self.release_ended();
         match self.live.remove(&watch_id) {
             Some(watch) => {
                 lock(&self.active).remove(&watch_id);
@@ -1935,7 +2000,7 @@ mod tests {
         let mut second = TcpStream::connect(address).unwrap();
         let mut reader = BufReader::new(second.try_clone().unwrap());
         read_hello(&mut reader);
-        second.write_all(format!("{{\"id\":0,\"op\":\"hello\",\"params\":{{\"token\":\"{TEST_TOKEN}\"}}}}\n").as_bytes()).unwrap();
+        second.write_all(format!("{{\"id\":0,\"op\":\"hello\",\"params\":{{\"protocol\":1,\"token\":\"{TEST_TOKEN}\"}}}}\n").as_bytes()).unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert_eq!(json::decode(line.trim()).unwrap().get("ok").and_then(Value::as_bool), Some(true));
@@ -1992,7 +2057,7 @@ mod tests {
         let mut send = |line: &str| stream.write_all(format!("{line}\n").as_bytes()).unwrap();
 
         assert_eq!(next().get("event").and_then(Value::as_str), Some("hello"));
-        send(&format!("{{\"id\":0,\"op\":\"hello\",\"params\":{{\"token\":\"{TEST_TOKEN}\"}}}}"));
+        send(&format!("{{\"id\":0,\"op\":\"hello\",\"params\":{{\"protocol\":1,\"token\":\"{TEST_TOKEN}\"}}}}"));
         assert_eq!(next().get("ok").and_then(Value::as_bool), Some(true));
         send("{\"id\":1,\"op\":\"watchDirectory\",\"params\":{\"path\":\"docs\"}}");
         let watched = next();
@@ -2044,6 +2109,115 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_that_ends_as_unavailable_frees_its_slot() {
+        // SAA-337: a deleted watched folder must not keep counting toward the 32-watch limit.
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+
+        struct Client {
+            stream: TcpStream,
+            reader: BufReader<TcpStream>,
+        }
+        impl Client {
+            fn send(&mut self, line: &str) {
+                self.stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+            }
+            fn next(&mut self) -> Value {
+                let mut line = String::new();
+                // The read timeout turns a silent agent into a failure, not a hang.
+                self.reader.read_line(&mut line).unwrap();
+                assert!(!line.is_empty(), "the agent closed the connection");
+                json::decode(line.trim()).unwrap()
+            }
+            /// The reply to request `id`; filesystem events read on the way are skipped.
+            fn reply(&mut self, id: i64) -> Value {
+                loop {
+                    let value = self.next();
+                    if value.get("id").and_then(Value::as_i64) == Some(id) {
+                        return value;
+                    }
+                }
+            }
+            fn watch(&mut self, id: i64, path: &str) -> Value {
+                self.send(&format!("{{\"id\":{id},\"op\":\"watchDirectory\",\"params\":{{\"path\":\"{path}\"}}}}"));
+                self.reply(id)
+            }
+            fn unwatch(&mut self, id: i64, watch_id: i64) -> Value {
+                self.send(&format!("{{\"id\":{id},\"op\":\"unwatchDirectory\",\"params\":{{\"watchId\":{watch_id}}}}}"));
+                self.reply(id)
+            }
+            fn wait_for_unavailable(&mut self, watch_id: i64) {
+                loop {
+                    let value = self.next();
+                    if value.get("event").and_then(Value::as_str) == Some("filesystemEvent")
+                        && value.get("watchId").and_then(Value::as_i64) == Some(watch_id)
+                    {
+                        assert_eq!(value.get("change").and_then(Value::as_str), Some("unavailable"), "{value:?}");
+                        return;
+                    }
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("remotehub-lifecycle-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..=MAX_WATCHES_PER_CONNECTION {
+            std::fs::create_dir(root.join(format!("d{index}"))).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let settings = Config { listen: address.to_string(), root: root.clone(), ..Config::inbound(Mode::Persistent) };
+        let server = std::thread::spawn(move || {
+            let capabilities = Capabilities::for_agent(Mode::Persistent, config::AGENT_VERSION);
+            serve_listener(&listener, &settings, &capabilities, TEST_TOKEN)
+        });
+
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut client = Client { reader: BufReader::new(stream.try_clone().unwrap()), stream };
+        assert_eq!(client.next().get("event").and_then(Value::as_str), Some("hello"));
+        client.send(&format!("{{\"id\":0,\"op\":\"hello\",\"params\":{{\"protocol\":1,\"token\":\"{TEST_TOKEN}\"}}}}"));
+        assert_eq!(client.reply(0).get("ok").and_then(Value::as_bool), Some(true));
+
+        // Fill all 32 slots with d0..d31 (watch ids 1..=32).
+        let n = MAX_WATCHES_PER_CONNECTION;
+        for index in 0..n {
+            let reply = client.watch(100 + index as i64, &format!("d{index}"));
+            assert_eq!(reply.get("result").and_then(|r| r.get("watchId")).and_then(Value::as_i64), Some(index as i64 + 1), "{reply:?}");
+        }
+        // Full: the next watch is refused.
+        assert_eq!(error_code(&client.watch(200, &format!("d{n}"))), Some("limit_exceeded"));
+
+        // Delete the folder watch 1 is on. The agent reports it unavailable...
+        std::fs::remove_dir(root.join("d0")).unwrap();
+        client.wait_for_unavailable(1);
+
+        // ...and that watch no longer holds a slot: a new watch succeeds as watch 33.
+        let added = client.watch(201, &format!("d{n}"));
+        assert_eq!(added.get("result").and_then(|r| r.get("watchId")).and_then(Value::as_i64), Some(n as i64 + 1), "{added:?}");
+        assert_eq!(error_code(&client.watch(202, &format!("d{n}"))), Some("limit_exceeded"), "the 32 slots are full again");
+
+        // A late unwatch for the released watch is answered as unknown and frees nothing.
+        assert_eq!(error_code(&client.unwatch(203, 1)), Some("unknown_watch"));
+        assert_eq!(error_code(&client.watch(204, &format!("d{n}"))), Some("limit_exceeded"), "the released id did not free a second slot");
+
+        // Unwatching a live watch does free exactly one slot.
+        assert_eq!(client.unwatch(205, 2).get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(client.watch(206, &format!("d{n}")).get("ok").and_then(Value::as_bool), Some(true));
+
+        // The connection is still healthy.
+        client.send("{\"id\":207,\"op\":\"ping\"}");
+        assert_eq!(client.reply(207).get("result").and_then(|r| r.get("pong")).and_then(Value::as_bool), Some(true));
+
+        client.send("{\"id\":208,\"op\":\"shutdown\"}");
+        assert_eq!(client.reply(208).get("id").and_then(Value::as_i64), Some(208));
+        assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn large_request_ids_are_echoed_exactly() {
         // SAA-328: a 64-bit id must not be rounded in the response.
         let output = transcript(Mode::Temporary, "{\"id\":18446744073709551615,\"op\":\"ping\"}\n");
@@ -2076,6 +2250,44 @@ mod tests {
     }
 
     #[test]
+    fn hello_with_a_top_level_or_missing_protocol_is_refused_not_authenticated() {
+        // SAA-332: before the fix, a top-level "protocol":99 was ignored and answered "authenticated".
+        let out = responses(
+            Mode::Persistent,
+            "{\"id\":1,\"op\":\"hello\",\"protocol\":99}\n{\"id\":2,\"op\":\"hello\",\"protocol\":1,\"params\":{\"protocol\":1}}\n{\"id\":3,\"op\":\"hello\"}\n{\"id\":4,\"op\":\"hello\",\"params\":{}}\n{\"id\":5,\"op\":\"ping\"}\n",
+        );
+        assert_eq!(out.len(), 5);
+        for (index, id) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            assert_eq!(error_code(&out[index]), Some("invalid_params"), "{:?}", out[index]);
+            assert_eq!(out[index].get("id").and_then(Value::as_i64), Some(id));
+        }
+        assert_eq!(out[4].get("result").and_then(|r| r.get("pong")).and_then(Value::as_bool), Some(true), "the session keeps serving");
+    }
+
+    #[test]
+    fn token_listener_does_not_authorize_on_a_hello_with_a_top_level_protocol() {
+        // A correct token inside a malformed hello must not open the connection:
+        // the next request is refused as unauthorized, just like a missing token.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let settings = config(Mode::Persistent);
+        let server = std::thread::spawn(move || {
+            let capabilities = Capabilities::for_agent(Mode::Persistent, config::AGENT_VERSION);
+            serve_listener(&listener, &settings, &capabilities, TEST_TOKEN)
+        });
+        let malformed = format!("{{\"id\":1,\"op\":\"hello\",\"protocol\":1,\"params\":{{\"token\":\"{TEST_TOKEN}\"}}}}");
+        let replies = listener_exchange(address, &[malformed, "{\"id\":2,\"op\":\"ping\"}".to_string()], 3);
+        assert_eq!(replies.len(), 2, "the malformed hello is answered, then the ping is refused and the connection closes: {replies:?}");
+        assert_eq!(error_code(&replies[0]), Some("invalid_params"));
+        assert_eq!(error_code(&replies[1]), Some("unauthorized"));
+
+        // The agent is still up and a well-formed hello with the token works.
+        let ok = listener_exchange(address, &[format!("{{\"id\":3,\"op\":\"hello\",\"params\":{{\"protocol\":1,\"token\":\"{TEST_TOKEN}\"}}}}"), "{\"id\":4,\"op\":\"shutdown\"}".to_string()], 3);
+        assert_eq!(ok[0].get("result").and_then(|r| r.get("event")).and_then(Value::as_str), Some("authenticated"));
+        assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
     fn heartbeat_reserved_and_unwired_ops_answer_without_stopping() {
         let out = responses(
             Mode::Persistent,
@@ -2101,5 +2313,40 @@ mod tests {
         let out = responses(Mode::Temporary, "{\"id\":8,\"op\":\"watchDirectory\",\"params\":{}}\n");
         assert_eq!(out[0].get("id").and_then(Value::as_i64), Some(8));
         assert_eq!(error_code(&out[0]), Some("invalid_params"));
+    }
+
+    fn untrusted_issuer() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+    }
+
+    fn network_outage() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused")
+    }
+
+    #[test]
+    fn untrusted_certificates_stop_the_outbound_agent_after_a_bounded_number_of_tries() {
+        let mut counter = UntrustedCertificate::default();
+        for attempt in 1..UNTRUSTED_CERTIFICATE_ATTEMPTS {
+            assert!(!counter.record(&untrusted_issuer()), "attempt {attempt} may still retry");
+        }
+        assert!(counter.record(&untrusted_issuer()), "the attempt at the cap stops the agent");
+    }
+
+    #[test]
+    fn network_outages_retry_forever_and_restart_the_count_of_untrusted_certificates() {
+        let mut counter = UntrustedCertificate::default();
+        for _ in 0..(UNTRUSTED_CERTIFICATE_ATTEMPTS * 3) {
+            assert!(!counter.record(&network_outage()), "a network outage is never fatal");
+        }
+        for _ in 0..UNTRUSTED_CERTIFICATE_ATTEMPTS - 1 {
+            counter.record(&untrusted_issuer());
+        }
+        assert!(!counter.record(&network_outage()), "an ordinary failure in between starts the count again");
+        assert!(!counter.record(&untrusted_issuer()), "the count restarts from one after the outage");
+        counter.reset();
+        for _ in 0..UNTRUSTED_CERTIFICATE_ATTEMPTS - 1 {
+            assert!(!counter.record(&untrusted_issuer()), "a reset (a connection that authenticated) starts a fresh count");
+        }
+        assert!(counter.record(&untrusted_issuer()), "the cap applies again after a reset");
     }
 }

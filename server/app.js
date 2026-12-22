@@ -27,6 +27,7 @@ import { INSTALL_STATUS, agentServerUrl, installAgent, reachableFrom } from './a
 import { HelperError } from './helper-deploy.js';
 import { SOUND_CLOSE, SoundHub } from './desktop-sound.js';
 import { HostStatus } from './host-status.js';
+import { withLiveAgent } from './capabilities.js';
 import { createGuacdHealth, publicDesktopHealth } from './guacd.js';
 import { attachAgent } from './agent-bridge.js';
 import { RDP_CLOSE, rdpPreflight } from './rdp.js';
@@ -129,10 +130,14 @@ export async function createServer(config, { log = console.log } = {}) {
   let setupCode = null;
 
   const viewHost = (host) => {
+    const live = hostStatus.view(host);
     const view = publicHost(
       { ...host, knownHost: host.knownHost ?? store.getKnownHost(host.address, host.port) },
-      { connected: registry.isConnected(host.id), live: hostStatus.view(host) },
+      { connected: registry.isConnected(host.id), live },
     );
+    // SAA-331: the capabilities field shows the agent as it is now. Only the agent summary is
+    // overlaid, on a copy; the stored capabilities stay as they are.
+    view.capabilities = withLiveAgent(view.capabilities, live.agent);
     // SAA-306: which desktop backends this host offers (no probing here: last discovery,
     // capabilities and guacd's last known plugin support), plus the owner's choice.
     const known = Object.fromEntries(['rdp', 'vnc'].map((p) => [p, protocolSupport.known(p)]));
@@ -200,7 +205,7 @@ export async function createServer(config, { log = console.log } = {}) {
   const trustProxy = app.get('trust proxy fn');
   const requestHost = (req) => trustedHostname(req, trustProxy);
 
-  const mcpRouter = await createMcpRouter({ config, store, sessions, registry, tokenOf, originAllowed, verifyPassword, requestHost, log });
+  const mcpRouter = await createMcpRouter({ config, store, sessions, registry, hostStatus, tokenOf, originAllowed, verifyPassword, requestHost, log });
 
   app.use((_req, res, next) => {
     res.set(SECURITY_HEADERS);

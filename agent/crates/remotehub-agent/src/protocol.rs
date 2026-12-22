@@ -123,6 +123,9 @@ pub struct Request {
     pub id: Value,
     pub op: String,
     pub params: Value,
+    /// The line carried a `protocol` key at its top level. Only `hello` reads
+    /// that position, and it refuses it: the version belongs in `params.protocol`.
+    pub top_level_protocol: bool,
 }
 
 impl Request {
@@ -136,6 +139,7 @@ impl Request {
             id: value.get("id").cloned().unwrap_or(Value::Null),
             op,
             params: value.get("params").cloned().unwrap_or(Value::Null),
+            top_level_protocol: value.get("protocol").is_some(),
         })
     }
 }
@@ -258,8 +262,9 @@ pub const MAX_COMMAND_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMessage {
-    /// Optional version negotiation. `protocol` is the peer's version, if sent.
-    Hello { protocol: Option<u32> },
+    /// Version negotiation: `protocol` is the peer's version from `params.protocol`.
+    /// Required; a hello without it, or with it at the top level, does not parse.
+    Hello { protocol: u32 },
     Ping,
     Heartbeat,
     Info,
@@ -316,10 +321,21 @@ impl ClientMessage {
         }
         let message = match request.op.as_str() {
             op::HELLO => {
+                if request.top_level_protocol {
+                    return Err(ProtocolError::with_code(
+                        code::INVALID_PARAMS,
+                        "hello takes the protocol version in params.protocol, not at the top level of the request",
+                    ));
+                }
                 let protocol = match params.get("protocol") {
-                    None | Some(Value::Null) => None,
+                    None | Some(Value::Null) => {
+                        return Err(ProtocolError::with_code(
+                            code::INVALID_PARAMS,
+                            format!("hello requires params.protocol, the integer protocol version (this agent speaks {})", PROTOCOL_VERSION),
+                        ))
+                    }
                     Some(value) => match value.as_i64() {
-                        Some(number) if (0..=u32::MAX as i64).contains(&number) => Some(number as u32),
+                        Some(number) if (0..=u32::MAX as i64).contains(&number) => number as u32,
                         _ => return Err(ProtocolError::with_code(code::INVALID_PARAMS, "params.protocol must be a non-negative integer")),
                     },
                 };
@@ -420,7 +436,7 @@ impl ClientMessage {
         let (name, params) = match self {
             ClientMessage::Hello { protocol } => (
                 op::HELLO.to_string(),
-                protocol.map_or(Value::Null, |p| Value::object(vec![("protocol", Value::Number(p as f64))])),
+                Value::object(vec![("protocol", Value::Number(*protocol as f64))]),
             ),
             ClientMessage::Ping => (op::PING.to_string(), Value::Null),
             ClientMessage::Heartbeat => (op::HEARTBEAT.to_string(), Value::Null),
@@ -454,7 +470,7 @@ impl ClientMessage {
             ClientMessage::ShutdownTemporary => (op::SHUTDOWN_TEMPORARY.to_string(), Value::Null),
             ClientMessage::ReservedDesktop { op } => (op.clone(), Value::Null),
         };
-        Request { id, op: name, params }
+        Request { id, op: name, params, top_level_protocol: false }
     }
 }
 
@@ -561,8 +577,7 @@ mod tests {
     #[test]
     fn every_typed_message_round_trips_through_the_wire_format() {
         let messages = vec![
-            ClientMessage::Hello { protocol: Some(1) },
-            ClientMessage::Hello { protocol: None },
+            ClientMessage::Hello { protocol: 1 },
             ClientMessage::Ping,
             ClientMessage::Heartbeat,
             ClientMessage::Info,
@@ -587,6 +602,7 @@ mod tests {
         assert_eq!(parse("{\"op\":\"watchDirectory\"}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"unwatchDirectory\",\"params\":{\"watchId\":-1}}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"hello\",\"params\":{\"protocol\":\"one\"}}").unwrap_err().code(), code::INVALID_PARAMS);
+        assert_eq!(parse("{\"op\":\"hello\",\"params\":{\"protocol\":-1}}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"ping\",\"params\":[1]}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"fs.list\",\"params\":{\"path\":5}}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"fs.list\"}").unwrap(), ClientMessage::ListDirectory { path: ".".into(), cursor: None, limit: crate::files::DEFAULT_DIRECTORY_PAGE_SIZE });
@@ -594,6 +610,33 @@ mod tests {
         assert_eq!(parse("{\"op\":\"fs.list\",\"params\":{\"cursor\":5}}").unwrap_err().code(), code::INVALID_PARAMS);
         assert_eq!(parse("{\"op\":\"exec.cancel\",\"params\":{\"requestId\":\"remotehub-1\"}}").unwrap(), ClientMessage::CancelRequest { request_id: "remotehub-1".into() });
         assert_eq!(parse("{\"op\":\"exec.cancel\",\"params\":{\"requestId\":\"\"}}").unwrap_err().code(), code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn hello_needs_the_version_in_params_and_nowhere_else() {
+        // SAA-332: the only accepted shape is params.protocol.
+        assert_eq!(parse("{\"id\":1,\"op\":\"hello\",\"params\":{\"protocol\":1}}").unwrap(), ClientMessage::Hello { protocol: 1 });
+        // A mismatched version still parses; the session answers protocol_mismatch.
+        assert_eq!(parse("{\"id\":1,\"op\":\"hello\",\"params\":{\"protocol\":99}}").unwrap(), ClientMessage::Hello { protocol: 99 });
+
+        // Missing params.protocol: refused with a message that names the field.
+        for line in ["{\"id\":1,\"op\":\"hello\"}", "{\"id\":1,\"op\":\"hello\",\"params\":{}}", "{\"id\":1,\"op\":\"hello\",\"params\":{\"protocol\":null}}"] {
+            let error = parse(line).unwrap_err();
+            assert_eq!(error.code(), code::INVALID_PARAMS, "{line}");
+            assert!(error.to_string().contains("params.protocol"), "{line}: {error}");
+        }
+
+        // Top-level protocol: refused even when params.protocol is also valid.
+        for line in [
+            "{\"id\":1,\"op\":\"hello\",\"protocol\":1}",
+            "{\"id\":1,\"op\":\"hello\",\"protocol\":99}",
+            "{\"id\":1,\"op\":\"hello\",\"protocol\":null}",
+            "{\"id\":1,\"op\":\"hello\",\"protocol\":1,\"params\":{\"protocol\":1}}",
+        ] {
+            let error = parse(line).unwrap_err();
+            assert_eq!(error.code(), code::INVALID_PARAMS, "{line}");
+            assert!(error.to_string().contains("top level"), "{line}: {error}");
+        }
     }
 
     #[test]

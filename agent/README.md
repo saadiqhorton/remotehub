@@ -150,14 +150,14 @@ operation passes one executable and argv, and anything else is rejected with `un
 
 | `op` | Params | Result |
 | --- | --- | --- |
-| `hello` | optional `{"protocol": N}` | `{"event":"authenticated","protocol":1,"mode":"..."}`, or `protocol_mismatch` if `N` differs |
+| `hello` | required `{"protocol": N}` inside `params`; a `protocol` at the top level of the request, or a missing `params.protocol`, is `invalid_params` | `{"event":"authenticated","protocol":1,"mode":"..."}`, or `protocol_mismatch` if `N` differs |
 | `ping` | — | `{"pong":true,"mode":"..."}` |
 | `heartbeat` | — | `{"alive":true}` |
 | `info` | — | OS, family, architecture, hostname, CPU count, version, mode |
 | `capabilities` | — | The versioned host capability model |
 | `fs.list` | `{"path":"...","cursor":"...","limit":N}`; path, cursor, and limit may be omitted | A name-sorted page with `entries`, `hasMore`, and `nextCursor`; default 100 entries, maximum 256 |
 | `exec.run` | `{"executable":"...","args":[...],"stdin":"...","timeoutMs":N}` | Bounded exit status and stdout/stderr; advertised only on Windows builds with Job Object termination |
-| `watchDirectory` | `{"path": "..."}` | `{"watchId":N,"path":"<absolute>"}`; non-recursive, confined to `--root` (`io_error` otherwise), at most 32 per connection (`limit_exceeded`) |
+| `watchDirectory` | `{"path": "..."}` | `{"watchId":N,"path":"<absolute>"}`; non-recursive, confined to `--root` (`io_error` otherwise), at most 32 per connection (`limit_exceeded`); a watch that ends as `unavailable` (its folder was removed or moved) stops counting toward that limit, and a later `unwatchDirectory` for it is `unknown_watch` |
 | `unwatchDirectory` | `{"watchId": N}` | `{"watchId":N,"stopped":true}`; `unknown_watch` if this connection has no such watch |
 | `shutdownTemporary` | — | Stops a temporary helper; `wrong_mode` on a persistent service |
 | `shutdown` | — | Acknowledges, then stops the agent (any mode) |
@@ -283,7 +283,9 @@ a service definition.
 
 - **Restarts:** the agent retries network drops itself and exits only when RemoteHub refuses its
   credential (exit 1, for example after the credential is revoked) or its settings are invalid
-  (exit 2). systemd does not restart those exits, so a revoked computer stops instead of retrying
+  (exit 2). A `wss://` server whose certificate has no trusted issuer (usually a missing
+  `--tls-ca`) is retried 10 times in a row, then the agent exits 2. Network errors never count
+  toward that limit. systemd does not restart those exits, so a revoked computer stops instead of retrying
   forever; it still restarts after a crash. launchd cannot filter by exit code, so on macOS a
   refused agent is retried at most once a minute. The Windows logon task starts the agent once
   per sign-in and does not restart it.

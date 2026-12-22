@@ -4,6 +4,20 @@
 // One MiB of control characters expands to at most six MiB in JSON, plus the bounded request envelope.
 const MAX_AGENT_FRAME_BYTES = 7 * 1024 * 1024;
 
+// SAA-331: after we send a close frame, a peer that never answers it keeps its TCP socket open,
+// and ws only drops that socket after its 30 s closeTimeout (node_modules/ws/lib/websocket.js:1388).
+// server.close() waits for open sockets, so shutdown stalled on such a peer. Healthy agents finish
+// the close handshake in milliseconds; the rest get this grace and are then terminated.
+export const AGENT_CLOSE_GRACE_MS = 500;
+
+/** Close an agent socket, and terminate it if the peer does not finish the close handshake in time. */
+export function closeAgentSocket(ws, code, reason) {
+  if (ws.readyState !== ws.OPEN && ws.readyState !== ws.CONNECTING) return;
+  ws.close(code, reason);
+  const timer = setTimeout(() => ws.terminate(), AGENT_CLOSE_GRACE_MS);
+  ws.once('close', () => clearTimeout(timer));
+}
+
 export class AgentRegistry {
   constructor() {
     this.connections = new Map();
@@ -36,7 +50,7 @@ export class AgentRegistry {
     const previous = this.connections.get(hostId);
     if (previous && previous.ws !== ws && previous.ws.readyState === previous.ws.OPEN) {
       previous.rejectPending(new Error('Host agent connection was replaced.'));
-      previous.ws.close(4002, 'replaced');
+      closeAgentSocket(previous.ws, 4002, 'replaced');
     }
     const record = {
       hostId,
@@ -140,9 +154,7 @@ export class AgentRegistry {
     this.connections.delete(hostId);
     current.rejectPending(new Error(reason || 'Host agent disconnected.'));
     this.notify(hostId, false);
-    if (current.ws.readyState === current.ws.OPEN || current.ws.readyState === current.ws.CONNECTING) {
-      current.ws.close(code, reason);
-    }
+    closeAgentSocket(current.ws, code, reason);
     return true;
   }
 
