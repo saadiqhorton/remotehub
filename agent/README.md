@@ -254,9 +254,17 @@ Its numbers are not capture performance; measure that with the benchmark below.
 
 ### Measuring capture on Windows
 
-Run this from a terminal on the Windows desktop you want to measure, signed in and
-unlocked. It needs Rust with the MSVC build tools. Do not run it from a service or an
-SSH shell: those have no interactive desktop to duplicate.
+Run this on the Windows desktop you want to measure, signed in and unlocked. Do not run
+it from a service or an SSH shell: those have no interactive desktop to duplicate.
+
+No Rust or Visual C++ install is needed: every Windows CI run uploads a self-contained
+`capture_bench.exe` as the `capture_bench-windows-x64` artifact. Download it from the run's
+page (or with `gh run download <run-id> -n capture_bench-windows-x64`), unzip it into a
+folder, and double-click it. It is unsigned, so Windows SmartScreen may ask: choose
+**More info**, then **Run anyway**. It captures for 30 seconds, writes `frame.bmp` and
+`capture-results.txt` next to itself, and keeps its window open until you press Enter.
+
+With Rust and the MSVC build tools you can build and run it instead:
 
 ```sh
 cd agent
@@ -267,13 +275,13 @@ During the 30 seconds, give it a realistic workload: scroll a long page, drag a 
 play a video, rest the pointer over a text field and then a link (different pointer
 shapes), and change the resolution or rotation once in Display settings. Then:
 
-1. Keep the printed metrics. `capture ms` is the cost of readback, rotation, and cursor
+1. Keep `capture-results.txt`. `capture ms` is the cost of readback, rotation, and cursor
    compositing per frame. `wait ms` is time the desktop had nothing new.
 2. Open `frame.bmp` and check that it is upright, has true colors, and shows the pointer
    where it was with the right shape. It is a picture of your screen, so treat it as private.
 3. Note CPU use of `capture_bench.exe` in Task Manager; the tool does not measure it.
 
-`--cursor omit` leaves the pointer out. To check a particular pointer or rotation in the
+`--cursor omit` leaves the pointer out; `--seconds N` changes the duration. To check a particular pointer or rotation in the
 saved image, set it up and keep it still until the run ends.
 
 ## Idle resource usage
