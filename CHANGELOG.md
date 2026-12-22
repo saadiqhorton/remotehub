@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Desktop**: a refused Windows (RDP) sign-in now says so instead of "ran into a problem".
+
 ## 0.1.0 — first public release
 
 - **Terminal**: SSH sessions in tabs with host-key pinning on first connect.

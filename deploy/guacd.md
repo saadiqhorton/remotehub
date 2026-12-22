@@ -106,7 +106,7 @@ RemoteHub's RDP layer is tested against one guacd build. Use the same one.
 | Source | `apache/guacamole-server` main @ `ecca029b13c36fc9dba0f7f6b897eaf952239c22` |
 | `configure.ac` version | 1.6.1 (unreleased main) |
 | Guacamole protocol version it reports | `VERSION_1_5_0` |
-| RDP library | FreeRDP 3 (tested with Debian 13 `libfreerdp3-3` 3.15.0) |
+| RDP library | FreeRDP 3. The upstream Dockerfile builds the newest 3.x release at build time, so it is not pinned (seen: 3.32.2 in the Compose image on 2026-12-22; earlier tests used Debian 13 `libfreerdp3-3` 3.15.0) |
 | Compose image | `remotehub/guacd:1.6.1-ecca029b`, built by `compose.yaml` (or the standalone `deploy/docker-compose.guacd.yml`) from that commit's upstream Dockerfile with `FREERDP_VERSION=3` |
 
 The released `guacamole/guacd:1.5.5` image is no longer used. RemoteHub relies on
@@ -165,8 +165,11 @@ and takes the SHA-256 fingerprint.
 
 - **First connect:** the fingerprint is stored on the host (`certPin`, `certPinnedAt`, both shown in the host's `desktop` view).
 - **Every connect:** the fingerprint must match the pin. RemoteHub also passes it to guacd as
-  `cert-fingerprints`, so FreeRDP refuses any other certificate on its own connection too
-  (this closes the gap between the check and guacd's connection).
+  `cert-fingerprints`, so on its own connection FreeRDP refuses a different certificate that the
+  system does not otherwise trust, such as another self-signed one. FreeRDP treats the list as
+  extra certificates to accept: one that passes normal CA and name checks is still accepted there
+  ([`tls.c`](https://github.com/FreeRDP/FreeRDP/blob/3.32.2/libfreerdp/crypto/tls.c#L1847)).
+  RemoteHub's own check above still compares every connect with the pin.
 - **Certificate changed:** the session closes with **4409** before guacd receives `connect`.
   Nothing is re-pinned automatically. The Desktop view shows "Connection failed" with an
   explanation and a **Trust this computer again** (the button that resets the certificate pin) button. After you have checked the new
@@ -188,15 +191,59 @@ and takes the SHA-256 fingerprint.
 
 ### Known limits
 
-- **NLA is not verified (SAA-340).** The test target was xrdp 0.10.1, which has no NLA. With
-  `security: "nla"`, xrdp makes guacd fail with `error 769` ("Security negotiation failed") and
-  close 1011. A Windows target with NLA has not been tested, nor has whether guacd's `required`
-  prompt runs before CredSSP there.
+#### Windows with NLA (SAA-340)
+
+Tested once, 2026-12-22, from a fresh clone under Docker Compose against one real Windows
+computer with network-level sign-in required (it selects CredSSP, `PROTOCOL_HYBRID`). guacd
+1.6.1 (`ecca029b`), built on Alpine 3.18 with FreeRDP 3.32.2. Its Windows version was not read.
+
+**Observed:**
+
+- With `security` `any` and `nla`, guacd asks for the password with `required`. A TCP relay that
+  logged TLS record sizes showed no CredSSP data from guacd while the prompt was open (45 s),
+  and the connection stayed usable; CredSSP started when the password was sent.
+- A wrong password for a made-up account is refused with status 769 and close 1011. The tab says
+  the sign-in was not accepted ([screenshot](../docs/saa-340/wrong-password.png)), does not retry
+  by itself, and forgets the password. It was not found in the server log, guacd log, data files
+  or browser storage.
+- The certificate is pinned on first use and guacd accepts it with `cert-fingerprints`. With a
+  different pin the connect closes 4409 after RemoteHub's certificate read, before guacd reaches
+  the computer ([screenshot](../docs/saa-340/certificate-changed.png)). **Trust this computer
+  again** pins the Windows certificate and reaches the sign-in prompt. The changed certificate was
+  produced by pointing a relay at a second RDP server, not by changing Windows.
+- Closing the tab at the prompt: guacd started CredSSP with no password and gave up; by record
+  size, no authentication message followed. Whether Windows logged anything was not checked.
+
+**Not verified:** a successful sign-in, the picture, typing, clipboard, sound, reconnect and
+resizing on Windows ([steps](../docs/saa-340/windows-check.md)); Kerberos or domain accounts;
+a locked, disabled or expired account (771 is mapped from guacd's source and unit-tested only).
+
+**Sources (documented behaviour):**
+
+- The prompt comes before CredSSP: FreeRDP 3.32.2
+  [`nla.c`](https://github.com/FreeRDP/FreeRDP/blob/3.32.2/libfreerdp/core/nla.c#L376) asks for
+  credentials before the first token is sent; guacd `ecca029b`
+  [`rdp.c`](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/rdp/rdp.c#L539)
+  turns that into `required`.
+- 769 and 771: guacd [`error.c`](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/rdp/error.c).
+  769 also covers a failed security negotiation, so the sign-in message is shown only after a
+  password was sent.
+- CredSSP is TLS, then Kerberos or NTLM inside it:
+  [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8e11581d-094f-461a-9fde-ba51af90cf8b).
+- `security`, `cert-fingerprints` and `resize-method`:
+  [Guacamole manual](https://guacamole.apache.org/doc/gug/configuring-guacamole.html).
+- Resize uses the Display Control channel: width 200 to 8192 and even, height 200 to 8192
+  ([MS-RDPEDISP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c)).
+  guacd sends at most one request per 500 ms while the sizes differ
+  ([`disp.c`](https://github.com/apache/guacamole-server/blob/ecca029b13c36fc9dba0f7f6b897eaf952239c22/src/protocols/rdp/channels/disp.c#L189)).
+
+#### xrdp
+
+- **xrdp 0.10.1 has no NLA.** With `security: "nla"`, guacd fails with `error 769`
+  ("Security negotiation failed") and close 1011.
 - **A wrong password on xrdp is not a 1011.** xrdp accepts the RDP connection and shows its own
   login dialog ("User does not exist, or could not be authenticated") inside the session. guacd
-  reports no error, so the user sees that dialog. Windows and NLA targets report auth failures
-  to guacd, which RemoteHub forwards and closes with 1011. The bridge is unit-tested for that, but
-  it has not been run against a real Windows target.
+  reports no error, so the user sees that dialog.
 
 ## What the user sees (SAA-349)
 
@@ -210,7 +257,9 @@ technical cause stays here and in the server log.
 | RDP target is not RDP (bad X.224 reply) | 4410 | This computer isn't offering a Windows remote desktop on that port. Check the port in this host's desktop settings. |
 | RDP TCP connect error / TLS error / timeout / early close | 4410 | RemoteHub couldn't reach (or couldn't open a safe connection to) this computer's remote desktop, or it didn't answer in time / closed the connection. Click Reconnect to try again. |
 | guacd lacks the rdp/vnc plugin | 400 / 4503 | RemoteHub can't open RDP (or VNC) desktops right now. |
-| guacd `error` instruction (any status code) | 1011 | The remote desktop ran into a problem. Click Reconnect to try again. (guacd's text and status code go to the log only.) |
+| RDP status 769 after a password was sent | 1011 | This computer didn’t accept that sign-in. Check the password, and the username saved for this computer, then click Reconnect to try again. |
+| RDP status 771 after a password was sent | 1011 | This computer didn’t let that account in. It may be locked, turned off, expired or not allowed to use remote desktop. Check the account on that computer. |
+| Any other guacd `error` instruction | 1011 | The remote desktop ran into a problem. Click Reconnect to try again. (guacd's text and status code go to the log only.) |
 | Desktop WS refused (session cap, Origin) | HTTP 503 / close 4403 | RemoteHub couldn't open this desktop. Close any desktop tabs you aren't using, then click Reconnect. |
 | VNC: ECONNREFUSED etc. / not RFB / unsupported security types | vnc-check | Nothing answered at host:port … / … isn't a VNC desktop … / This VNC desktop uses a sign-in method RemoteHub can't use. |
 
