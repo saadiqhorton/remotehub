@@ -1,0 +1,64 @@
+# SAA-361 measurement overlay on compose.yaml. Separate project, volume and image tags so it
+# can run next to a live install; no host ports are published. Use through run.py.
+# Every container is pinned to one CPU core (SAA361_CORE, default 1) so the load stays off the host's other core.
+name: rh-saa361
+
+services:
+  remotehub:
+    cpuset: "${SAA361_CORE:-1}"
+    image: rh-saa361/server:run
+    restart: "no"
+    ports: !reset []
+    environment:
+      SESSION_TTL_HOURS: "12"
+    volumes: !override
+      - remotehub-data:/app/data
+      # Test-only copy of the bridge that merges guacd parameters under test (see run.py).
+      - ${SAA361_WORK:?}/desktop-bridge.js:/app/server/desktop-bridge.js:ro
+      - ${SAA361_WORK:?}/tune:/tune:ro
+  guacd:
+    cpuset: "${SAA361_CORE:-1}"
+    # The image compose.yaml builds from the pinned guacamole-server commit; run.py checks it exists.
+    image: ${SAA361_GUACD_IMAGE:-remotehub/guacd:1.6.1-ecca029b}
+    build: !reset null
+    pull_policy: never
+    restart: "no"
+  target-vnc:
+    cpuset: "${SAA361_CORE:-1}"
+    image: rh-saa361/target:run
+    build:
+      context: ./test/scripts/saa361
+      dockerfile: target.Dockerfile
+    environment: { MODE: vnc }
+    init: true
+    cpu_shares: 512
+    mem_limit: 1g
+    shm_size: 256m
+    networks: [desktop]
+  target-rdp:
+    cpuset: "${SAA361_CORE:-1}"
+    image: rh-saa361/target:run
+    environment: { MODE: rdp }
+    init: true
+    cpu_shares: 512
+    mem_limit: 1g
+    shm_size: 256m
+    networks: [desktop]
+  browser:
+    cpuset: "${SAA361_CORE:-1}"
+    image: rh-saa361/browser:run
+    build:
+      context: ./test/scripts/saa361
+      dockerfile: browser.Dockerfile
+    command: ["sleep", "infinity"]
+    init: true
+    cpu_shares: 512
+    mem_limit: 2g
+    shm_size: 512m
+    volumes:
+      - ./test/scripts/saa361:/saa361:ro
+    networks: [desktop]
+
+volumes:
+  remotehub-data:
+    name: rh-saa361_data
