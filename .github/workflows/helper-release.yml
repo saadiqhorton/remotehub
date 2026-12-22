@@ -67,6 +67,8 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      # gh runs outside the checkout, so it has to be told which repository.
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
