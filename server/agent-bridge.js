@@ -98,6 +98,8 @@ export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostS
         mode: parsed.hello.mode === 'persistent' || parsed.hello.mode === 'temporary' ? parsed.hello.mode : null,
         protocol: PROTOCOL_VERSION,
         operations: Array.isArray(parsed.hello.operations) ? parsed.hello.operations.filter((op) => ['fs.list', 'fs.list.page', 'fs.read', 'fs.write', 'exec.run', 'audio.capture'].includes(op)) : [],
+        // SAA-333: an agent that reports files.watch serves directory watches on this socket.
+        watch: parsed.hello.capabilities?.files?.watch === true,
       },
     });
     detachStatus = hostStatus?.attach(host.id, `registered:${nextConnection++}`, reportFromHello(parsed.hello, 'registered')) ?? detachStatus;
@@ -107,6 +109,7 @@ export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostS
       const current = registry.get(host.id);
       if (current?.ws !== ws) return; // a replaced connection no longer speaks for this computer
       if (current.resolveRequest(message)) return;
+      if (message?.event === 'filesystemEvent') return current.deliver(message); // live watch (server/agent-watch.js)
       sound?.agentEvent(host.id, message); // desktop sound (server/desktop-sound.js)
     });
     log(`agent connected host=${host.id}`);

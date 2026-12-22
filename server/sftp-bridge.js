@@ -10,7 +10,7 @@ import {
   openSocket,
 } from './ssh-bridge.js';
 import { reportFromHello } from './host-status.js';
-import { DEFAULT_AGENT_PORT, createAgentWatch, readAgentToken } from './agent-watch.js';
+import { DEFAULT_AGENT_PORT, createAgentWatch, createRegistryWatch, readAgentToken } from './agent-watch.js';
 import { deployHelper, helperTokens } from './helper-deploy.js';
 
 const { Client } = ssh2;
@@ -378,7 +378,7 @@ function createTransferController({ ws, send, sftp, opError, isClosed }) {
  */
 let nextFilesSession = 1;
 
-export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, helperDir = null, helperOptions = {}, hostStatus = null }) {
+export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, helperDir = null, helperOptions = {}, hostStatus = null, registry = null }) {
   const sessionId = nextFilesSession++;
   const detachers = new Map(); // source -> detach fn (SAA-300 live host status)
   const agentPresence = (source) => ({
@@ -404,6 +404,8 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
   const pending = new Map();
   let mutationPending = null;
   let agentWatch = null;
+  // SAA-333: live updates through the host's outbound-registered agent, when it can watch.
+  let registryWatch = null;
   // SAA-299: at most one temporary helper per Files session.
   // { state: 'starting'|'running'|'stopping', promise?, handle? }
   let helper = null;
@@ -433,6 +435,8 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
     transfers = null;
     agentWatch?.close();
     agentWatch = null;
+    registryWatch?.close();
+    registryWatch = null;
     for (const detach of detachers.values()) detach();
     detachers.clear();
     const endConnection = () => {
@@ -903,6 +907,7 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
           isClosed: () => closed,
         });
         agentWatch = makePortWatch();
+        if (registry) registryWatch = createRegistryWatch({ registry, hostId: host.id, send, log });
         send({ t: 'status', s: 'ready' });
         if (helperDir) send({ t: 'helper-status', s: 'available' });
         if (helperDir && host.filesAutoHelper === true) {
@@ -1030,6 +1035,13 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
         const path = safePath(message.path);
         if (path === null || path === '.') return;
         watchPath = path;
+        // A registered agent that can watch is preferred; it answers on the connection it already holds.
+        // Without one, the loopback agent or temporary helper below serves the watch, and the registered
+        // agent takes over when it connects.
+        if (registryWatch?.watch(path)) {
+          agentWatch?.unwatch();
+          break;
+        }
         if (!agentWatch) {
           // A helper being started or stopped reports its own status when ready.
           if (!helper) send({ t: 'watch-status', s: 'off', path, reason: 'live updates are disabled' });
@@ -1041,6 +1053,7 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
       case 'unwatch':
         watchPath = null;
         agentWatch?.unwatch();
+        registryWatch?.unwatch();
         break;
       case 'helper-start':
         autoHelperDecided = true;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Files**: a computer whose agent is connected outbound (registered with RemoteHub) now shows LIVE and
+  updates on create, rename and delete without polling. Agents older than this keep polling.
 - **Files**: a per-computer setting, off by default, starts the temporary connection when Files opens
   (skipped while the installed agent is connected; never retried after a failure or a Stop).
 - **Temporary helper**: hosts with leftover helper folders start faster. Folders the cleanup chose

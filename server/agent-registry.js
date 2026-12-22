@@ -59,6 +59,17 @@ export class AgentRegistry {
       connectedAt: new Date().toISOString(),
       ws,
       pending: new Map(),
+      // Unsolicited agent events (SAA-333 filesystemEvent) go to these listeners.
+      listeners: new Set(),
+      subscribe: (fn) => {
+        record.listeners.add(fn);
+        return () => record.listeners.delete(fn);
+      },
+      deliver: (message) => {
+        for (const fn of record.listeners) {
+          try { fn(message); } catch { /* one watcher must not break the connection */ }
+        }
+      },
       request: (op, params = {}, timeoutMs = 15000, { signal } = {}) => new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(new Error('Host agent request cancelled.'));
         if (ws.readyState !== ws.OPEN) return reject(new Error('Host agent is disconnected.'));
