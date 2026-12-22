@@ -472,7 +472,9 @@ export function attachFiles(ws, { store, log, agentPort = DEFAULT_AGENT_PORT, he
     helper = starting;
     starting.promise = (async () => {
       const root = await new Promise((resolve, reject) => sftp.realpath('.', (err, home) => (err ? reject(err) : resolve(home))));
-      return deployHelper({ conn, sftp, helperDir, root, tokens: helperTokens, log, ...helperOptions });
+      // SAA-339: the sweep's keep memory is per host, port and SSH user.
+      const sweepScope = JSON.stringify([host.username, host.address, host.port]);
+      return deployHelper({ conn, sftp, helperDir, root, tokens: helperTokens, log, sweepScope, ...helperOptions });
     })().then((handle) => {
       if (closed || helper !== starting) {
         // Teardown (or a stop) raced the deploy: teardown awaits this promise and stops it.

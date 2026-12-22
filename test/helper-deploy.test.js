@@ -5,7 +5,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  CWD_COMMAND, HELPER_DIR_PREFIX, createHelperTokens, deployHelper, helperBinaryName, parsePlatform, shellQuote, sweepStaleHelpers,
+  CWD_COMMAND, HELPER_DIR_PREFIX, SWEEP_KEEP_IN_USE_MS, createHelperTokens, createSweepKeepCache, deployHelper, helperBinaryName,
+  parsePlatform, shellQuote, sweepStaleHelpers,
 } from '../server/helper-deploy.js';
 
 test('parsePlatform maps uname output to supported helper builds only', () => {
@@ -239,6 +240,7 @@ const hex = (c) => c.repeat(16);
 // Host model: path -> { type: 'dir'|'file'|'symlink', uid, mtime, target? }
 function sweepHost(entries, { uid = 1000, ps = 'init\n', idOutput, cwd = 'C /home/me\nRH_CWD_OK\n', hardlinks = [] } = {}) {
   const tree = new Map(entries);
+  const state = { ps, cwd }; // what the host reports now; a test may change it between sweeps
   const err = (code) => Object.assign(new Error(`status ${code}`), { code });
   const bits = { dir: 0o040000, file: 0o100000, symlink: 0o120000 };
   const attrsOf = (e) => ({ mode: bits[e.type] | (e.perm ?? 0o700), uid: e.uid ?? uid, mtime: e.mtime ?? NOW });
@@ -268,7 +270,7 @@ function sweepHost(entries, { uid = 1000, ps = 'init\n', idOutput, cwd = 'C /hom
       s.stderr = new EventEmitter();
       s.close = () => {};
       cb(null, s);
-      let out = command === 'id -u; date +%s' ? (idOutput ?? `${uid}\n${NOW}\n`) : command === 'ps -ww -A -o args=' ? ps : command === CWD_COMMAND ? cwd : '';
+      let out = command === 'id -u; date +%s' ? (idOutput ?? `${uid}\n${NOW}\n`) : command === 'ps -ww -A -o args=' ? state.ps : command === CWD_COMMAND ? state.cwd : '';
       const find = /^find -P '([^']+)' /.exec(command);
       if (find) {
         // Model `find -P dir -mindepth 1 ( -type l -o ( ! -type d -links +1 ) ) -print`.
@@ -279,7 +281,7 @@ function sweepHost(entries, { uid = 1000, ps = 'init\n', idOutput, cwd = 'C /hom
       setImmediate(() => { if (out) s.emit('data', out); s.emit('close'); });
     },
   };
-  return { tree, sftp, conn, ops };
+  return { tree, sftp, conn, ops, state };
 }
 
 test('sweep removes only stale, own, unused helper folders and never follows symlinks', async () => {
@@ -435,4 +437,118 @@ test('a large process list is read in full: an in-use folder listed after 4 KB o
   const result = await sweepStaleHelpers({ conn: host.conn, sftp: host.sftp });
   assert.deepEqual(result, { removed: [], kept: [{ name: `remotehub-helper-${hex('c')}`, reason: 'in use' }] });
   assert.ok(host.tree.has(`${inUse}/remotehub-agent`));
+});
+
+// ---- sweep keep memory (SAA-339) ------------------------------------------------------
+
+const HOST_SCOPE = JSON.stringify(['me', 'host.example', 22]);
+
+test('the sweep keep memory matches one exact folder state, expires, and stays bounded', () => {
+  let clock = 0;
+  const cache = createSweepKeepCache({ max: 2, now: () => clock });
+  cache.set('a', 'sig-1', 'in use', 1_000);
+  assert.equal(cache.get('a', 'sig-1'), 'in use');
+  assert.equal(cache.get('a', 'sig-2'), null, 'a changed folder is never matched');
+  assert.equal(cache.get('a', 'sig-1'), null, 'and the mismatch dropped the entry');
+
+  cache.set('b', 's', 'contains a link', 1_000);
+  cache.set('c', 's', 'in use', 1_000);
+  cache.set('d', 's', 'in use', 1_000);
+  assert.equal(cache.size, 2, 'bounded: the oldest entry is evicted');
+  assert.equal(cache.get('b', 's'), null);
+
+  clock = 999;
+  assert.equal(cache.get('c', 's'), 'in use', 'still live just before expiry');
+  clock = 1_000;
+  assert.equal(cache.get('d', 's'), null, 'expired at its TTL');
+  cache.forget('c');
+  assert.equal(cache.size, 0);
+});
+
+test('a folder kept for a content reason is not scanned again until it changes', async () => {
+  const name = `remotehub-helper-${hex('6')}`;
+  const kept = `/tmp/${name}`;
+  const host = sweepHost([
+    ['/tmp', { type: 'dir', uid: 0 }],
+    [kept, { type: 'dir', mtime: NOW - 5 * HOUR }],
+    [`${kept}/remotehub-agent`, { type: 'file' }],
+    [`${kept}/escape`, { type: 'symlink', target: '/home/me' }],
+  ]);
+  const keeps = createSweepKeepCache();
+  const sweep = () => sweepStaleHelpers({ conn: host.conn, sftp: host.sftp, keeps, scope: HOST_SCOPE });
+  assert.deepEqual((await sweep()).kept, [{ name, reason: 'contains a link' }]);
+
+  // Same state: kept again with only the identity probe and the folder's own lstat.
+  host.conn.execs.length = 0;
+  host.ops.length = 0;
+  assert.deepEqual((await sweep()).kept, [{ name, reason: 'contains a link' }]);
+  assert.deepEqual(host.conn.execs, ['id -u; date +%s'], 'no process, cwd or link scan');
+  assert.ok(!host.ops.some(([op, p]) => op === 'readdir' && p === kept), 'the folder is not listed again');
+
+  // The folder changes (the symlink goes): it is judged in full again, and removed once clean.
+  host.tree.delete(`${kept}/escape`);
+  host.tree.get(kept).mtime = NOW - 4 * HOUR;
+  host.conn.execs.length = 0;
+  const after = await sweep();
+  assert.ok(host.conn.execs.includes('ps -ww -A -o args='), 'changed folder re-scanned');
+  assert.deepEqual(after.removed, [name]);
+  assert.equal(host.tree.has(kept), false);
+});
+
+test('an in-use keep is remembered only until its expiry, then the folder is judged again', async () => {
+  const name = `remotehub-helper-${hex('7')}`;
+  const dir = `/tmp/${name}`;
+  const host = sweepHost([
+    ['/tmp', { type: 'dir', uid: 0 }],
+    [dir, { type: 'dir', mtime: NOW - 5 * HOUR }],
+    [`${dir}/remotehub-agent`, { type: 'file' }],
+  ], { ps: `${dir}/remotehub-agent --mode temporary\n` });
+  let clock = 0;
+  const keeps = createSweepKeepCache({ now: () => clock });
+  const sweep = () => {
+    host.conn.execs.length = 0;
+    return sweepStaleHelpers({ conn: host.conn, sftp: host.sftp, keeps, scope: HOST_SCOPE });
+  };
+  assert.deepEqual((await sweep()).kept, [{ name, reason: 'in use' }]);
+
+  // The helper has exited, but within the expiry the sweep does not look again.
+  host.state.ps = 'init\n';
+  assert.deepEqual((await sweep()).kept, [{ name, reason: 'in use' }]);
+  assert.ok(!host.conn.execs.includes('ps -ww -A -o args='), 'remembered: no process scan');
+
+  clock = SWEEP_KEEP_IN_USE_MS;
+  const later = await sweep();
+  assert.ok(host.conn.execs.includes('ps -ww -A -o args='), 'after expiry the folder is judged again');
+  assert.deepEqual(later.removed, [name]);
+  assert.equal(host.tree.has(dir), false);
+});
+
+test('remembered keeps are never shared between hosts, ports or SSH users, and nothing is remembered without a scope', async () => {
+  const name = `remotehub-helper-${hex('8')}`;
+  const dir = `/tmp/${name}`;
+  const entries = [
+    ['/tmp', { type: 'dir', uid: 0 }],
+    [dir, { type: 'dir', mtime: NOW - 5 * HOUR }],
+    [`${dir}/remotehub-agent`, { type: 'file' }],
+  ];
+  const keeps = createSweepKeepCache();
+  const busy = sweepHost(entries, { ps: `${dir}/remotehub-agent --mode temporary\n` });
+  assert.deepEqual((await sweepStaleHelpers({ conn: busy.conn, sftp: busy.sftp, keeps, scope: HOST_SCOPE })).kept, [{ name, reason: 'in use' }]);
+
+  // Same path and state, but another host, port or user: the keep is not inherited, so the
+  // folder (now idle on that host) is removed by its own scan.
+  for (const scope of [JSON.stringify(['me', 'other.example', 22]), JSON.stringify(['me', 'host.example', 2222]), JSON.stringify(['you', 'host.example', 22])]) {
+    const idle = sweepHost(entries);
+    const result = await sweepStaleHelpers({ conn: idle.conn, sftp: idle.sftp, keeps, scope });
+    assert.ok(idle.conn.execs.includes('ps -ww -A -o args='), `scope ${scope} is scanned`);
+    assert.deepEqual(result.removed, [name], `scope ${scope} judged on its own`);
+  }
+
+  // Without a scope the sweep remembers nothing and scans every time.
+  const unscoped = sweepHost(entries, { ps: `${dir}/remotehub-agent --mode temporary\n` });
+  for (let run = 0; run < 2; run += 1) {
+    unscoped.conn.execs.length = 0;
+    await sweepStaleHelpers({ conn: unscoped.conn, sftp: unscoped.sftp, keeps });
+    assert.ok(unscoped.conn.execs.includes('ps -ww -A -o args='), `unscoped run ${run + 1} scans`);
+  }
 });
