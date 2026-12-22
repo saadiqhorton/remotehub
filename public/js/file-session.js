@@ -1519,6 +1519,9 @@ export class FileSession {
     } else if (message.s === 'failed') {
       helper.state = 'failed';
       this.notice = `Temporary connection couldn’t start: ${message.reason || 'unknown error'}${message.cleaned === false ? ' Cleanup could not be confirmed.' : ''}`;
+      // SAA-336: an automatic start can fail before the first listing lands, and that listing
+      // clears the notice. Keep the reason until the listing shows it.
+      if (this.view !== 'ready' && this.view !== 'empty') this.reconcileNotice = this.notice;
     }
     this.renderBrowser();
   }

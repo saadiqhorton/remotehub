@@ -38,6 +38,13 @@ export const HELPER_STOP_TIMEOUT_MS = 5_000;
 export const HELPER_EXEC_TIMEOUT_MS = 10_000;
 // Stale-helper sweep: only folders older than this are candidates.
 export const HELPER_STALE_SECS = 60 * 60;
+// Sweep keep memory (SAA-339): folders the sweep kept, per host and user.
+export const SWEEP_KEEP_CACHE_MAX = 256;
+// An in-use keep expires quickly: the process holding the folder can exit at any time.
+export const SWEEP_KEEP_IN_USE_MS = 5 * 60_000;
+// A content keep stays until the folder changes; this is only a backstop, because
+// a hard link can be removed without touching the folder itself.
+export const SWEEP_KEEP_CONTENT_MS = 60 * 60_000;
 // Exactly the names deployHelper creates.
 const HELPER_DIR_NAME = /^remotehub-helper-[0-9a-f]{16}$/;
 const S_IFMT = 0o170000;
@@ -118,6 +125,57 @@ export function createHelperTokens({ ttlMs = HELPER_TOKEN_TTL_MS, now = Date.now
 
 // One registry per server process.
 export const helperTokens = createHelperTokens();
+
+/**
+ * Remembers the folders the sweep kept, so a later start skips the scans for them.
+ * It can only make the sweep keep MORE: an entry is consulted after every cheap
+ * check and before any scan, and it is never a reason to remove anything.
+ * An entry matches only the exact folder state it was recorded for (`signature`),
+ * expires, and the map is bounded.
+ */
+export function createSweepKeepCache({ max = SWEEP_KEEP_CACHE_MAX, now = Date.now } = {}) {
+  const entries = new Map(); // key -> { signature, reason, expiresAt }
+  return {
+    /** The reason the folder was kept, or null when there is no live entry for this exact state. */
+    get(key, signature) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (entry.signature !== signature || entry.expiresAt <= now()) {
+        entries.delete(key);
+        return null;
+      }
+      return entry.reason;
+    },
+    set(key, signature, reason, ttlMs) {
+      const at = now();
+      for (const [k, entry] of entries) if (entry.expiresAt <= at) entries.delete(k);
+      entries.delete(key);
+      entries.set(key, { signature, reason, expiresAt: at + ttlMs });
+      while (entries.size > max) entries.delete(entries.keys().next().value);
+    },
+    forget(key) {
+      entries.delete(key);
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+// The only keep reasons that are remembered, with how long. Every other reason is
+// re-checked on each start: those are host-wide or transient (unreadable folder,
+// unavailable process list or link check, failed removal).
+const REMEMBERED_KEEPS = {
+  'in use': SWEEP_KEEP_IN_USE_MS,
+  'in use (working directory)': SWEEP_KEEP_IN_USE_MS,
+  'contains a link': SWEEP_KEEP_CONTENT_MS,
+  'unexpected contents': SWEEP_KEEP_CONTENT_MS,
+};
+
+export const helperKeepCache = createSweepKeepCache();
+
+/** What a folder looks like to the sweep: any change to these invalidates a remembered keep. */
+const sweepSignature = (attrs) => [attrs.mode, attrs.uid, attrs.gid, attrs.size, attrs.mtime].join(':');
 
 // ---- small promise wrappers over ssh2 -------------------------------------------
 
@@ -256,11 +314,21 @@ function parseCwds(output) {
  *    or a hard link (nlink > 1) inside keeps the folder (checked over SFTP and
  *    with `find -P`, which never follows links). Any subdirectory keeps it too.
  * Any doubt keeps the folder. Sweep errors never block a deploy.
+ *
+ * With `keeps` (a createSweepKeepCache) and `scope` (the host and SSH user), a folder
+ * kept for a remembered reason in the same state is kept again without the process,
+ * cwd or link scans. The cheap checks above still run first, and a changed folder
+ * is re-checked in full.
  * @returns {Promise<{removed: string[], kept: {name: string, reason: string}[]}>}
  */
-export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE, staleSecs = HELPER_STALE_SECS, log = () => {} }) {
+export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE, staleSecs = HELPER_STALE_SECS, log = () => {}, keeps = null, scope = null }) {
   const result = { removed: [], kept: [] };
-  const keep = (name, reason) => result.kept.push({ name, reason });
+  // `entry` ({ key, signature }) is set for a per-folder check, so the keep can be remembered.
+  const keep = (name, reason, entry = null) => {
+    result.kept.push({ name, reason });
+    const ttlMs = REMEMBERED_KEEPS[reason];
+    if (entry && ttlMs) keeps.set(entry.key, entry.signature, reason, ttlMs);
+  };
   const [uidText, nowText] = (await execText(conn, 'id -u; date +%s')).trim().split(/\s+/);
   const uid = Number(uidText);
   const hostNow = Number(nowText);
@@ -283,10 +351,15 @@ export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE,
     if (attrs.uid !== uid) { keep(name, 'other owner'); continue; }
     if (hostNow - attrs.mtime < staleSecs) { keep(name, 'fresh'); continue; }
     if (attrs.mode & 0o077) { keep(name, 'shared permissions'); continue; }
-    candidates.push({ name, dir });
+    // Keyed by host, SSH user and the host's uid, so no two hosts or users share an entry.
+    const key = keeps && scope ? [scope, uid, tmpBase, name].join('\u0000') : null;
+    const signature = sweepSignature(attrs);
+    const remembered = key ? keeps.get(key, signature) : null;
+    if (remembered) { keep(name, remembered); continue; }
+    candidates.push({ name, dir, entry: key ? { key, signature } : null });
   }
-  // No candidate passed the name/owner/age/not-symlink/0700 checks: skip the
-  // process, working-directory and link scans entirely.
+  // No candidate passed the name/owner/age/not-symlink/0700 checks (or was remembered
+  // as kept): skip the process, working-directory and link scans entirely.
   if (!candidates.length) return result;
 
   // One process listing for all candidates. If it cannot be read, keep everything.
@@ -301,12 +374,12 @@ export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE,
     for (const { name } of candidates) keep(name, 'working directories unavailable');
     return result;
   }
-  for (const { name, dir } of candidates) {
-    if (processes.includes(`${dir}/`)) { keep(name, 'in use'); continue; }
+  for (const { name, dir, entry } of candidates) {
+    if (processes.includes(`${dir}/`)) { keep(name, 'in use', entry); continue; }
     // macOS reports /private/tmp/... for /tmp/...: compare against both spellings.
     const real = await sftpCall(sftp, 'realpath', dir).catch(() => dir);
     const inside = (cwd) => [dir, real].some((d) => cwd === d || cwd.startsWith(`${d}/`));
-    if (cwds.some(inside)) { keep(name, 'in use (working directory)'); continue; }
+    if (cwds.some(inside)) { keep(name, 'in use (working directory)', entry); continue; }
     let entries;
     try {
       entries = await sftpCall(sftp, 'readdir', dir);
@@ -316,16 +389,17 @@ export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE,
     }
     const children = entries.filter(({ filename }) => filename !== '.' && filename !== '..');
     const kinds = children.map(({ attrs }) => attrs.mode & S_IFMT);
-    if (kinds.includes(S_IFLNK)) { keep(name, 'contains a link'); continue; }
-    if (kinds.some((kind) => kind !== S_IFREG)) { keep(name, 'unexpected contents'); continue; }
+    if (kinds.includes(S_IFLNK)) { keep(name, 'contains a link', entry); continue; }
+    if (kinds.some((kind) => kind !== S_IFREG)) { keep(name, 'unexpected contents', entry); continue; }
     // SFTP attrs carry no link count: ask the host for hard links (and symlinks again).
     const links = await execText(conn, linkCheckCommand(dir)).catch(() => null);
     if (links === null || !links.split('\n').includes('RH_FIND_OK')) { keep(name, 'link check unavailable'); continue; }
-    if (links.trim() !== 'RH_FIND_OK') { keep(name, 'contains a link'); continue; }
+    if (links.trim() !== 'RH_FIND_OK') { keep(name, 'contains a link', entry); continue; }
     try {
       for (const { filename } of children) await sftpCall(sftp, 'unlink', `${dir}/${filename}`);
       await sftpCall(sftp, 'rmdir', dir);
       result.removed.push(name);
+      if (entry) keeps.forget(entry.key);
     } catch {
       keep(name, 'could not remove');
     }
@@ -338,7 +412,7 @@ export async function sweepStaleHelpers({ conn, sftp, tmpBase = HELPER_TMP_BASE,
  * Deploy and start a temporary helper.
  * @returns {Promise<object>} handle: { platform, dir, open, readToken, onExit, stop }
  */
-export async function deployHelper({ conn, sftp, helperDir, root, tokens = helperTokens, log = () => {}, tmpBase = HELPER_TMP_BASE, ttlSecs = HELPER_TTL_SECS, sweep = {} }) {
+export async function deployHelper({ conn, sftp, helperDir, root, tokens = helperTokens, log = () => {}, tmpBase = HELPER_TMP_BASE, ttlSecs = HELPER_TTL_SECS, sweep = {}, sweepCache = helperKeepCache, sweepScope = null }) {
   if (!helperDir) throw new HelperError('disabled', 'Temporary connections are not set up on this RemoteHub server.');
   const platform = parsePlatform(await execText(conn, 'uname -sm'));
   if (!platform) throw new HelperError('unsupported', 'A temporary connection isn\u2019t available for this computer\u2019s system yet. It works on Linux and Mac computers.');
@@ -349,7 +423,7 @@ export async function deployHelper({ conn, sftp, helperDir, root, tokens = helpe
     throw new HelperError('no-binary', `This RemoteHub server has no ${helperBinaryName(platform)} helper build.`);
   }
   try {
-    await sweepStaleHelpers({ conn, sftp, tmpBase, log, ...sweep });
+    await sweepStaleHelpers({ conn, sftp, tmpBase, log, keeps: sweepCache, scope: sweepScope, ...sweep });
   } catch {
     log('stale temporary helper sweep skipped');
   }

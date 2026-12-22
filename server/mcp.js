@@ -1,6 +1,7 @@
 import express from 'express';
 import { createHash, randomBytes } from 'node:crypto';
 import { BASIC_SCOPES, createMcpOAuthRouter } from './mcp-oauth.js';
+import { withLiveAgent } from './capabilities.js';
 
 // A 1 MiB write can expand to 6 MiB when JSON escapes control characters; keep room for its envelope.
 const MAX_BODY = 8 * 1024 * 1024;
@@ -114,7 +115,7 @@ function toolList(grant, registry, config) {
   }));
 }
 
-export async function createMcpRouter({ config, store, sessions, registry, tokenOf, originAllowed, verifyPassword, requestHost, log = () => {} }) {
+export async function createMcpRouter({ config, store, sessions, registry, hostStatus = null, tokenOf, originAllowed, verifyPassword, requestHost, log = () => {} }) {
   const router = express.Router();
   const oauth = await createMcpOAuthRouter({ express, config, store, sessions, tokenOf, originAllowed, verifyPassword, requestHost, log });
   oauth.setRegistry(registry);
@@ -258,7 +259,7 @@ export async function createMcpRouter({ config, store, sessions, registry, token
       req.once('aborted', abortIfDisconnected);
       res.once('close', abortIfResponseClosed);
       try {
-        result = await callTool(message.params, grant, { store, registry, metadata, config, signal: controller.signal });
+        result = await callTool(message.params, grant, { store, registry, hostStatus, metadata, config, signal: controller.signal });
       } finally {
         req.removeListener('aborted', abortIfDisconnected);
         res.removeListener('close', abortIfResponseClosed);
@@ -316,7 +317,7 @@ export async function createMcpRouter({ config, store, sessions, registry, token
   return router;
 }
 
-async function callTool(params, grant, { store, registry, metadata, config, signal }) {
+async function callTool(params, grant, { store, registry, hostStatus = null, metadata, config, signal }) {
   const name = params?.name;
   const args = params?.arguments ?? {};
   const tool = tools.find((item) => item.name === name);
@@ -330,7 +331,8 @@ async function callTool(params, grant, { store, registry, metadata, config, sign
   if (validation) return toolError(validation);
   if (name === 'remotehub.hosts.list') {
     const hosts = store.listHosts().filter((host) => grant.hostIds.includes(host.id) && registry.isConnected(host.id))
-      .map((host) => ({ hostId: host.id, name: host.name, address: host.address, agent: host.agent, capabilities: host.capabilities }));
+      // SAA-331: the agent is reported as connected now; the stored capabilities are not changed.
+      .map((host) => ({ hostId: host.id, name: host.name, address: host.address, agent: host.agent, capabilities: withLiveAgent(host.capabilities, hostStatus?.view(host).agent) }));
     return toolResult({ hosts });
   }
   if (!grant.hostIds.includes(args.hostId)) return toolError('The selected host is outside this OAuth grant.');

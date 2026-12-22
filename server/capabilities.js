@@ -174,3 +174,23 @@ export function mergeCapabilities(base, reports = []) {
   capabilities.agent = { ...capabilities.agent, available: agent.available, mode: agent.mode, version: agent.version };
   return { capabilities, provenance, agent };
 }
+
+/**
+ * The stored capabilities with the agent summary as it is right now (SAA-331). Only
+ * `agent.available`, `mode` and `version` change; every other stored value is copied
+ * through as it is. Returns a new object: the stored one (persisted in data/) is never
+ * touched, because a connected agent is live state and must not be written to disk.
+ */
+export function withLiveAgent(capabilities, agent) {
+  if (!isPlainObject(capabilities)) return capabilities;
+  const live = isPlainObject(agent) ? agent : {};
+  return {
+    ...capabilities,
+    agent: {
+      ...(isPlainObject(capabilities.agent) ? capabilities.agent : {}),
+      available: live.available === true,
+      mode: AGENT_MODES.has(live.mode) ? live.mode : null,
+      version: typeof live.version === 'string' ? live.version : null,
+    },
+  };
+}

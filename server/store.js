@@ -92,7 +92,7 @@ export class Store {
 
   async addHost(fields) {
     const now = new Date().toISOString();
-    const { capabilities, desktopPort, ...rest } = fields ?? {};
+    const { capabilities, desktopPort, filesAutoHelper, ...rest } = fields ?? {};
     const host = {
       id: randomBytes(8).toString('hex'),
       ...rest,
@@ -101,6 +101,7 @@ export class Store {
       updatedAt: now,
     };
     if (Number.isInteger(desktopPort)) host.desktopPort = desktopPort;
+    if (filesAutoHelper === true) host.filesAutoHelper = true;
     this.data.hosts.push(host);
     await this.save();
     return host;
@@ -109,8 +110,10 @@ export class Store {
   async updateHost(id, fields) {
     const host = this.getHost(id);
     if (!host) return null;
-    const { capabilities, desktopPort, ...rest } = fields ?? {};
+    const { capabilities, desktopPort, filesAutoHelper, ...rest } = fields ?? {};
     Object.assign(host, rest, { updatedAt: new Date().toISOString() });
+    // SAA-336: an edit that omits the setting leaves the stored value alone.
+    if (typeof filesAutoHelper === 'boolean') host.filesAutoHelper = filesAutoHelper;
     // Ordinary edits (the host dialog never sends capabilities) leave the stored
     // capabilities untouched; explicit capability updates are normalized first.
     if (capabilities !== undefined) host.capabilities = normalizeCapabilities(capabilities);

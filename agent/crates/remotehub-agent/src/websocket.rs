@@ -493,6 +493,17 @@ impl Outbound {
     }
 }
 
+/// True when a connection failed because the server's certificate has no trusted issuer
+/// (rustls `CertificateError::UnknownIssuer`, typically a `wss://` server whose CA was not given
+/// with `--tls-ca`). That is a trust setting, not a network outage. rustls reports handshake
+/// failures as an `io::Error` whose inner error is the `rustls::Error` (rustls-0.23.45 src/conn.rs:677).
+pub fn is_untrusted_issuer(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| matches!(tls, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)))
+}
+
 pub fn connect(url: &ServerUrl, tls_ca: Option<&Path>, tls_insecure: bool) -> io::Result<Outbound> {
     let tcp = TcpStream::connect(url.connect_addr())?;
     prepare_socket(&tcp)?;
@@ -607,6 +618,54 @@ mod tests {
         buffered.extend_from_slice(&((MAX_INBOUND_FRAME_BYTES as u64) + 1).to_be_bytes());
         let error = parse_buffered_frame(&mut buffered).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // Throwaway self-signed certificate and key for `localhost`. No root trusts it, and the
+    // test only uses it to make a real TLS server; it protects nothing.
+    const UNTRUSTED_TEST_CERT_PEM: &str = include_str!("../tests/fixtures/untrusted-test-cert.pem");
+    const UNTRUSTED_TEST_KEY_PEM: &str = include_str!("../tests/fixtures/untrusted-test-key.pem");
+
+    fn pem_der(pem: &str) -> Vec<u8> {
+        let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+        b64_decode(&body).unwrap()
+    }
+
+    #[test]
+    fn a_certificate_with_no_trusted_issuer_is_recognised_on_a_real_tls_handshake() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::ServerConfig;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(pem_der(UNTRUSTED_TEST_CERT_PEM))],
+                    PrivateKeyDer::from(PrivatePkcs8KeyDer::from(pem_der(UNTRUSTED_TEST_KEY_PEM))),
+                )
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            // The client refuses the certificate and closes, so this handshake ends in an error.
+            let _ = conn.complete_io(&mut tcp);
+        });
+
+        let url = ServerUrl::parse(&format!("wss://localhost:{port}/ws/agent")).unwrap();
+        let error = connect(&url, None, false).err().expect("an untrusted certificate must fail the connection");
+        assert!(is_untrusted_issuer(&error), "UnknownIssuer must be recognised, got: {error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_network_failures_are_not_untrusted_issuers() {
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+        assert!(!is_untrusted_issuer(&refused));
+        let other_tls = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::General("bad record".into()));
+        assert!(!is_untrusted_issuer(&other_tls), "only UnknownIssuer is a trust setting");
     }
 
     #[test]

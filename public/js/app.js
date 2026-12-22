@@ -753,6 +753,8 @@ function openHostDialog(host = null) {
   form.elements.port.value = host?.port || 22;
   form.elements.username.value = host?.username || '';
   fillDesktopFields(form, host);
+  // SAA-336: off unless the saved host says otherwise.
+  form.elements.filesAutoHelper.checked = host?.filesAutoHelper === true;
   $('host-dialog-kicker').textContent = host ? 'Edit computer' : 'New computer';
   $('host-dialog-title').textContent = host ? host.name : 'Add a machine';
   $('host-save-btn').textContent = host ? 'Save changes' : 'Save computer';
@@ -778,6 +780,7 @@ async function saveHost(event) {
     address: form.elements.address.value,
     port: form.elements.port.value,
     username: form.elements.username.value,
+    filesAutoHelper: form.elements.filesAutoHelper.checked === true,
   };
   if (desktopPortDirty(form)) body.desktopPort = optionalPortField(form.elements.desktopPort.value);
   const desktop = desktopSettingsFromForm(form);

@@ -296,4 +296,28 @@ test('a connected agent reports version, mode and OS/arch, and its capabilities 
   assert.equal(agentStatus(view).summary, 'Not connected right now');
 });
 
+test('SAA-331: the host capabilities field reports the agent while it is connected, and the stored value is untouched', async () => {
+  const host = await addHost();
+  const issued = await client.request(`/api/hosts/${host.id}/agent`, { method: 'POST' });
+  const storedBefore = JSON.stringify(env.app.store.getHost(host.id).capabilities);
+  const socket = openAgent(env.base);
+  await socket.opened;
+  socket.send(hello(host.id, issued.body.token));
+  await socket.untilControl((message) => message.event === 'authenticated', 'authenticated');
+
+  let view = (await client.request('/api/hosts')).body.hosts.find((item) => item.id === host.id);
+  assert.equal(view.capabilities.agent.available, true, 'capabilities.agent.available must be true while the agent is connected');
+  assert.equal(view.capabilities.agent.mode, 'persistent');
+  assert.equal(view.capabilities.agent.version, '0.1.0');
+  assert.equal(view.effectiveCapabilities.agent.available, true);
+  assert.equal(view.capabilities.terminal.ssh, env.app.store.getHost(host.id).capabilities.terminal.ssh);
+  assert.equal(JSON.stringify(env.app.store.getHost(host.id).capabilities), storedBefore, 'live agent state is never written to the stored capabilities');
+
+  socket.ws.close();
+  await socket.closed();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  view = (await client.request('/api/hosts')).body.hosts.find((item) => item.id === host.id);
+  assert.equal(view.capabilities.agent.available, false, 'the field goes back to false when the agent leaves');
+});
+
 });

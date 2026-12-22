@@ -304,3 +304,65 @@ test('a rejected handshake never announces the agent (SAA-300)', async () => {
   assert.deepEqual(events, []);
   watch.close();
 });
+
+test('SAA-336 probe: connects and says whether the agent answered, without asking it to watch anything', async () => {
+  const settled = [];
+  const agent = fakeAgent();
+  const sent = [];
+  const watch = createAgentWatch({
+    open: (done) => agent.open(done),
+    readToken: (done) => done(null, TOKEN),
+    send: (message) => sent.push(message),
+    onSettled: (up) => settled.push(up),
+  });
+  watch.probe();
+  await settle();
+  assert.deepEqual(settled, [true]);
+  assert.equal(watch.state, 'ready');
+  assert.deepEqual(agent.received.map((request) => request.op), ['hello']);
+  assert.deepEqual(sent, [], 'nothing is reported to the browser by a probe');
+  watch.watch('/home/me');
+  await settle();
+  assert.deepEqual(settled, [true], 'the outcome is reported once');
+  agent.drop();
+  await settle();
+  assert.deepEqual(settled, [true], 'a later drop does not report again');
+  watch.close();
+});
+
+test('SAA-336 probe: a missing token, a refused connection, or a rejected handshake settles as no agent, once', async () => {
+  const settled = [];
+  const noToken = createAgentWatch({
+    open: (done) => fakeAgent().open(done),
+    readToken: (done) => done(new Error('agent token file not readable')),
+    send: () => {},
+    onSettled: (up) => settled.push(['no-token', up]),
+  });
+  noToken.probe();
+  await settle();
+
+  const refused = fakeAgent();
+  refused.refuse = true;
+  const offline = createAgentWatch({
+    open: (done) => refused.open(done),
+    readToken: (done) => done(null, TOKEN),
+    send: () => {},
+    onSettled: (up) => settled.push(['offline', up]),
+  });
+  offline.probe();
+  await settle();
+  offline.probe();
+  offline.watch('/home/me');
+  await settle();
+
+  const rejecting = createAgentWatch({
+    open: (done) => fakeAgent({ token: 'f'.repeat(64) }).open(done),
+    readToken: (done) => done(null, TOKEN),
+    send: () => {},
+    onSettled: (up) => settled.push(['rejected', up]),
+  });
+  rejecting.probe();
+  await settle();
+  assert.deepEqual(settled, [['no-token', false], ['offline', false], ['rejected', false]]);
+  for (const watch of [noToken, offline, rejecting]) watch.close();
+});

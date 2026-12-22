@@ -211,7 +211,7 @@ test('capability actions, launcher and host editing remain usable', async () => 
   assert.equal(app.state.sessions.length, 1);
 
   const form = document.createElement('form');
-  form.formElements = Object.fromEntries(['name', 'address', 'port', 'username'].map((key) => [key, { value: '', focus() {} }]));
+  form.formElements = { ...Object.fromEntries(['name', 'address', 'port', 'username'].map((key) => [key, { value: '', focus() {} }])), filesAutoHelper: { checked: false } };
   form.setAttribute('id', 'host-form');
   document.body.append(form);
   // SAA-317: the agent install controls in the host dialog are reset on every open.
@@ -507,7 +507,7 @@ test('saving a host calls updateHost on the open files session', async () => {
   app.state.sessions = [files];
   app.state.editingHost = host;
   const form = document.createElement('form');
-  form.formElements = Object.fromEntries(['name', 'address', 'port', 'username'].map((key) => [key, { value: host[key] }]));
+  form.formElements = { ...Object.fromEntries(['name', 'address', 'port', 'username'].map((key) => [key, { value: host[key] }])), filesAutoHelper: { checked: false } };
   form.setAttribute('id', 'host-form');
   document.body.append(form);
   const save = document.createElement('button');

@@ -2,11 +2,21 @@
 
 ## Unreleased
 
+- **Files**: a per-computer setting, off by default, starts the temporary connection when Files opens
+  (skipped while the installed agent is connected; never retried after a failure or a Stop).
+- **Temporary helper**: hosts with leftover helper folders start faster. Folders the cleanup chose
+  to keep are remembered for a while instead of being re-scanned on every start.
+- **Agent**: a `hello` without `params.protocol` is now refused. A deleted watched folder no longer
+  holds one of the 32 watch slots. Update and restart agents to get both.
 - **Desktop (VNC)**: typing lags less while video plays. VNC sessions now ask for the `tight`
   encoding and 24-bit color (was 16-bit). The picture tradeoff: photos and video may be sent as
   JPEG and are no longer pixel-exact. `REMOTEHUB_VNC_ENCODINGS` overrides the list. See
   [deploy/guacd.md](deploy/guacd.md#vnc-saa-361).
 - **Desktop**: a refused Windows (RDP) sign-in now says so instead of "ran into a problem".
+- **Agent**: while an agent is connected, the host's `capabilities.agent.available` is `true` (also in the MCP
+  host list). Stopping the server no longer waits about 3 s for an agent that ignores the close. An outbound
+  agent whose `wss://` certificate has no trusted issuer (usually a missing `--tls-ca`) stops with exit status 2
+  after 10 tries instead of retrying forever.
 
 ## 0.1.0 — first public release
 
