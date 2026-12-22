@@ -64,3 +64,21 @@ jobs:
       - name: Test WASAPI silent-packet handling
         if: runner.os == 'Windows'
         run: cargo test --manifest-path vendor/wasapi/Cargo.toml --lib
+      # Feasibility check only: a hosted runner's desktop is not a real workload.
+      - name: Try a real DXGI grab
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        run: |
+          cargo build --release --example capture_bench
+          ./target/release/examples/capture_bench.exe --seconds 20 --out capture-ci.bmp &
+          bench=$!
+          sleep 8
+          powershell -NoProfile -Command "Set-DisplayResolution -Width 1280 -Height 720 -Force" || echo "could not change resolution"
+          wait $bench
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: capture-ci
+          path: agent/capture-ci.bmp
+          if-no-files-found: ignore
+          retention-days: 7

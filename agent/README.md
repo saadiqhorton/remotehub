@@ -222,15 +222,45 @@ SAA-307 adds a platform-agnostic `desktop` module. Shared code only sees
 
 | Platform | Backend | Notes |
 | --- | --- | --- |
-| Windows | DXGI Desktop Duplication (`desktop::windows`) | Cursor include/omit, resolution-change reinit, capture metrics |
+| Windows | DXGI Desktop Duplication (`desktop::windows`) | Primary output only; cursor include/omit, rotation, reopen on resolution or desktop change, capture metrics |
 | Others | Stub | `desktop.capture.start` returns `unsupported_platform` |
+
+With `cursor: include`, the real pointer shape (monochrome, color, or masked color) is
+composited onto the frame. Some display drivers draw the pointer into the desktop image
+themselves; DXGI then reports no separate pointer, and `omit` cannot remove it. Frames
+are always upright: DXGI hands out unrotated surfaces, and the agent turns them on the CPU.
+The pixel work is in `desktop/compose.rs` and is unit tested on every platform.
 
 `capabilities.desktop.nativeStream` stays **false** on every platform. guacd remains
 the primary Desktop path. The browser Auto selector is unchanged. Native streaming
 is not turned on for real sessions until later measurement work (SAA-361, SAA-362).
 
-`desktop.capture.workload` uses FakeCapture so metrics are reproducible in CI on
-every OS; real DXGI metrics come from `desktop.capture.metrics` on Windows.
+`desktop.capture.workload` uses FakeCapture so the protocol can be tested on every OS.
+Its numbers are not capture performance; measure that with the benchmark below.
+
+### Measuring capture on Windows
+
+Run this from a terminal on the Windows desktop you want to measure, signed in and
+unlocked. It needs Rust with the MSVC build tools. Do not run it from a service or an
+SSH shell: those have no interactive desktop to duplicate.
+
+```sh
+cd agent
+cargo run --release --example capture_bench -- --seconds 30 --out frame.bmp
+```
+
+During the 30 seconds, give it a realistic workload: scroll a long page, drag a window,
+play a video, rest the pointer over a text field and then a link (different pointer
+shapes), and change the resolution or rotation once in Display settings. Then:
+
+1. Keep the printed metrics. `capture ms` is the cost of readback, rotation, and cursor
+   compositing per frame. `wait ms` is time the desktop had nothing new.
+2. Open `frame.bmp` and check that it is upright, has true colors, and shows the pointer
+   where it was with the right shape. It is a picture of your screen, so treat it as private.
+3. Note CPU use of `capture_bench.exe` in Task Manager; the tool does not measure it.
+
+`--cursor omit` leaves the pointer out. To check a particular pointer or rotation in the
+saved image, set it up and keep it still until the run ends.
 
 ## Idle resource usage
 
@@ -272,7 +302,7 @@ agent/
         ├── protocol.rs            # versioned envelope, handshake, ops
         ├── transport.rs           # newline-delimited JSON framing (stdio / TCP)
         ├── capabilities.rs        # versioned host capability model (SAA-285)
-        ├── desktop/               # capture abstraction + DXGI backend (SAA-307)
+        ├── desktop/               # capture abstraction, rotation/cursor pixels, DXGI (SAA-307)
         ├── files.rs               # listing + root confinement for the Files surface
         ├── system.rs              # OS / arch / hostname / CPU info
         ├── lifecycle.rs           # startup, request loop, shutdown, both modes

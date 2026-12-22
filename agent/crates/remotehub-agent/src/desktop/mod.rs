@@ -9,6 +9,7 @@
 //! false on every platform so real Desktop sessions keep using guacd (SAA-361,
 //! SAA-362).
 
+pub mod compose;
 mod stub;
 #[cfg(windows)]
 mod windows;
@@ -66,13 +67,20 @@ pub struct Frame {
     /// Packed BGRA8 pixels.
     pub pixels: Vec<u8>,
     pub cursor_visible: bool,
-    pub captured_at: Duration,
+    /// Time spent waiting for the desktop to present something new.
+    pub wait_time: Duration,
+    /// Time spent turning that update into these pixels (readback, rotation,
+    /// cursor). This is the capture cost; `wait_time` is mostly desktop idleness.
+    pub process_time: Duration,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureMetrics {
     pub frames_captured: u64,
+    /// Grabs that timed out because nothing on screen changed.
     pub frames_dropped: u64,
+    /// Desktop updates merged into a later frame because the caller was busy.
+    pub frames_coalesced: u64,
     pub resolution_resets: u64,
     pub total_capture_ns: u64,
     pub last_width: u32,
@@ -95,6 +103,7 @@ impl CaptureMetrics {
             ("backend", Value::string(self.backend)),
             ("framesCaptured", Value::Number(self.frames_captured as f64)),
             ("framesDropped", Value::Number(self.frames_dropped as f64)),
+            ("framesCoalesced", Value::Number(self.frames_coalesced as f64)),
             ("resolutionResets", Value::Number(self.resolution_resets as f64)),
             ("averageCaptureMs", Value::Number(self.average_capture_ms())),
             ("lastWidth", Value::Number(self.last_width as f64)),
@@ -242,7 +251,8 @@ impl CaptureBackend for FakeCapture {
             stride,
             pixels,
             cursor_visible,
-            captured_at: elapsed,
+            wait_time: Duration::ZERO,
+            process_time: elapsed,
         })
     }
 
