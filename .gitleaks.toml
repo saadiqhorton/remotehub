@@ -4,4 +4,8 @@ useDefault = true
 
 [allowlist]
 description = "Self-signed certificates and keys generated only for the RDP certificate-pinning tests (CN=remotehub-test-rdp-a/b). They protect nothing; see test/fixtures/rdp/README.txt."
-paths = ['''^test/fixtures/rdp/key-[ab]\.pem$''']
+paths = [
+  '''^test/fixtures/rdp/key-[ab]\.pem$''',
+  # Throwaway localhost key for the agent's untrusted-certificate test (SAA-331).
+  '''^agent/crates/remotehub-agent/tests/fixtures/untrusted-test-key\.pem$''',
+]

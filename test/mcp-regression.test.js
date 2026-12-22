@@ -2079,3 +2079,20 @@ test('concurrent refresh issuance cannot pass the final token-capacity slot twic
   assert.equal(state.data.tokens[refreshTokenHash(rejected.refreshToken)]?.kind, 'refresh',
     'the rejected concurrent request keeps its live refresh grant');
 });
+
+test('SAA-331: MCP hosts.list reports a connected agent in the host capabilities field', async (t) => {
+  const ctx = await startMcpEnvironment();
+  t.after(() => ctx.env.stop());
+
+  const client = await registerClient(ctx);
+  const granted = await authorize(ctx, client, ['hosts:read', 'offline_access']);
+  assert.equal(granted.response.status, 200);
+  const sessionId = await initializeMcp(ctx, granted.tokens.access_token);
+  const listed = await callTool(ctx, granted.tokens.access_token, sessionId, 2, 'remotehub.hosts.list', {});
+  assert.equal(listed.response.status, 200);
+  const hosts = listed.body.result.structuredContent.hosts;
+  const entry = hosts.find((host) => host.hostId === ctx.host.id);
+  assert.ok(entry, 'the connected host is listed');
+  assert.equal(entry.capabilities.agent.available, true, 'capabilities.agent.available is true while the agent is connected');
+  assert.equal(entry.capabilities.agent.version, '0.1.0');
+});

@@ -283,7 +283,9 @@ a service definition.
 
 - **Restarts:** the agent retries network drops itself and exits only when RemoteHub refuses its
   credential (exit 1, for example after the credential is revoked) or its settings are invalid
-  (exit 2). systemd does not restart those exits, so a revoked computer stops instead of retrying
+  (exit 2). A `wss://` server whose certificate has no trusted issuer (usually a missing
+  `--tls-ca`) is retried 10 times in a row, then the agent exits 2. Network errors never count
+  toward that limit. systemd does not restart those exits, so a revoked computer stops instead of retrying
   forever; it still restarts after a crash. launchd cannot filter by exit code, so on macOS a
   refused agent is retried at most once a minute. The Windows logon task starts the agent once
   per sign-in and does not restart it.

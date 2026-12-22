@@ -204,10 +204,12 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
     eprintln!("{}: connecting outbound to {} as host {host_id}", config::AGENT_NAME, server.display());
 
     let mut delay = 1u64;
+    let mut untrusted = UntrustedCertificate::default();
     loop {
         match connect_outbound(config, &server, capabilities.clone()) {
             Ok(Outcome::Shutdown) => return ExitCode::SUCCESS,
             Ok(Outcome::Disconnected) => {
+                untrusted.reset();
                 eprintln!("{}: disconnected; reconnecting in {delay}s", config::AGENT_NAME);
                 delay = 1;
             }
@@ -219,6 +221,17 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
                 return ExitCode::from(1);
             }
             Err(OutboundError::Io(error)) => {
+                // SAA-331: a certificate with no trusted issuer is a settings problem (usually a missing
+                // --tls-ca), so after a bounded number of tries the agent stops with exit status 2, which
+                // the systemd unit does not restart (RestartPreventExitStatus=1 2). Network errors never count.
+                if untrusted.record(&error) {
+                    eprintln!(
+                        "{}: {error}; the server's certificate is still not trusted after {UNTRUSTED_CERTIFICATE_ATTEMPTS} attempts. \
+                         Pass --tls-ca with the certificate authority that signed it, then start the agent again.",
+                        config::AGENT_NAME
+                    );
+                    return ExitCode::from(2);
+                }
                 eprintln!("{}: {error}; retrying in {delay}s", config::AGENT_NAME);
             }
         }
@@ -230,6 +243,33 @@ fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
 enum OutboundError {
     Fatal(AuthFailure),
     Io(io::Error),
+}
+
+/// Consecutive connection attempts refused because the server's certificate has no trusted issuer
+/// before the outbound agent gives up (SAA-331).
+const UNTRUSTED_CERTIFICATE_ATTEMPTS: u32 = 10;
+
+/// Counts consecutive attempts refused for an untrusted certificate. Any other outcome starts the
+/// count again, so only an unbroken run of trust failures stops the agent.
+#[derive(Debug, Default)]
+struct UntrustedCertificate {
+    consecutive: u32,
+}
+
+impl UntrustedCertificate {
+    /// Record one failed attempt. Returns true once the agent should stop retrying.
+    fn record(&mut self, error: &io::Error) -> bool {
+        if websocket::is_untrusted_issuer(error) {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.consecutive = 0;
+        }
+        self.consecutive >= UNTRUSTED_CERTIFICATE_ATTEMPTS
+    }
+
+    fn reset(&mut self) {
+        self.consecutive = 0;
+    }
 }
 
 fn connect_outbound(config: &Config, server: &ServerUrl, capabilities: Capabilities) -> Result<Outcome, OutboundError> {
@@ -2273,5 +2313,40 @@ mod tests {
         let out = responses(Mode::Temporary, "{\"id\":8,\"op\":\"watchDirectory\",\"params\":{}}\n");
         assert_eq!(out[0].get("id").and_then(Value::as_i64), Some(8));
         assert_eq!(error_code(&out[0]), Some("invalid_params"));
+    }
+
+    fn untrusted_issuer() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+    }
+
+    fn network_outage() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused")
+    }
+
+    #[test]
+    fn untrusted_certificates_stop_the_outbound_agent_after_a_bounded_number_of_tries() {
+        let mut counter = UntrustedCertificate::default();
+        for attempt in 1..UNTRUSTED_CERTIFICATE_ATTEMPTS {
+            assert!(!counter.record(&untrusted_issuer()), "attempt {attempt} may still retry");
+        }
+        assert!(counter.record(&untrusted_issuer()), "the attempt at the cap stops the agent");
+    }
+
+    #[test]
+    fn network_outages_retry_forever_and_restart_the_count_of_untrusted_certificates() {
+        let mut counter = UntrustedCertificate::default();
+        for _ in 0..(UNTRUSTED_CERTIFICATE_ATTEMPTS * 3) {
+            assert!(!counter.record(&network_outage()), "a network outage is never fatal");
+        }
+        for _ in 0..UNTRUSTED_CERTIFICATE_ATTEMPTS - 1 {
+            counter.record(&untrusted_issuer());
+        }
+        assert!(!counter.record(&network_outage()), "an ordinary failure in between starts the count again");
+        assert!(!counter.record(&untrusted_issuer()), "the count restarts from one after the outage");
+        counter.reset();
+        for _ in 0..UNTRUSTED_CERTIFICATE_ATTEMPTS - 1 {
+            assert!(!counter.record(&untrusted_issuer()), "a reset (a connection that authenticated) starts a fresh count");
+        }
+        assert!(counter.record(&untrusted_issuer()), "the cap applies again after a reset");
     }
 }
