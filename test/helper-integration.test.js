@@ -238,6 +238,47 @@ test('closing Files stops a running helper; nothing persists on the host', { tim
   }
 });
 
+test('closing Files removes a helper that cannot remove itself: RemoteHub stops it before the SSH connection ends', { timeout: 60_000 }, async () => {
+  // SAA-318: teardown must stop the helper over SFTP while the connection is still open.
+  // A helper that does not delete its own files is the case only RemoteHub can clean up.
+  const fixture = await startHelperFixture({ selfClean: false });
+  const { session } = fixture;
+  try {
+    await waitFor(() => session.helper.available && session.state === 'ready' && !session.pending, 'helper offered');
+    session.toggleHelper();
+    await waitFor(() => session.liveSource === 'helper', 'live through the helper');
+    const [helper] = fixture.helpers;
+    session.dispose();
+    fixture.session = null;
+    await waitFor(() => helper.eof && helper.exitCode === 0, 'helper told to exit on close');
+    await waitFor(() => fixture.leftovers(helper.dir).length === 0, 'RemoteHub removed the helper files');
+    assert.equal(helperTokens.consume(helper.token), false, 'token invalid after the session');
+    assertNoSecrets(fixture);
+  } finally {
+    await fixture.stop();
+  }
+});
+
+test('an SSH drop while a helper runs ends it and removes its files; the token is gone', { timeout: 60_000 }, async () => {
+  // SAA-318: the SSH connection fails under a live helper. The exec channel closes, the
+  // helper sees EOF and removes itself (selfClean), and RemoteHub never reuses the token.
+  const fixture = await startHelperFixture({ selfClean: true });
+  const { session, ssh } = fixture;
+  try {
+    await waitFor(() => session.helper.available && session.state === 'ready' && !session.pending, 'helper offered');
+    session.toggleHelper();
+    await waitFor(() => session.liveSource === 'helper', 'live through the helper');
+    const [helper] = fixture.helpers;
+    ssh.closeClients();
+    await waitFor(() => helper.eof && helper.exitCode === 0, 'helper saw the channel end');
+    await waitFor(() => fixture.leftovers(helper.dir).length === 0, 'helper files removed after the SSH drop');
+    assert.equal(helperTokens.consume(helper.token), false, 'token invalid after the SSH drop');
+    assertNoSecrets(fixture);
+  } finally {
+    await fixture.stop();
+  }
+});
+
 test('failures: unsupported OS uploads nothing; a refused helper is still cleaned up', { timeout: 60_000 }, async () => {
   const unsupported = await startHelperFixture({ uname: 'Windows_NT x86_64' });
   try {
