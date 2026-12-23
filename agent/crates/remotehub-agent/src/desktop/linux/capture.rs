@@ -90,18 +90,20 @@ impl Encoder {
     pub fn spawn(display: &Display, input: (u32, u32), output: (u32, u32), fps: u32) -> Result<Encoder, DesktopError> {
         let args = ffmpeg_args(&display.name(), input, output, fps);
         let mut command = Command::new("ffmpeg");
-        command
-            .args(&args)
-            .env("DISPLAY", display.name())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&args).env("DISPLAY", display.name()).stdin(Stdio::null());
         if let Some(auth) = &display.auth {
             command.env("XAUTHORITY", auth);
         }
+        Encoder::from_command(command, "ffmpeg", fps)
+    }
+
+    /// Run `command`, whose stdout is an Annex-B H.264 stream, and queue its access units.
+    /// The caller sets the program's arguments and stdin; stdout and stderr are taken here.
+    pub fn from_command(mut command: Command, program: &str, fps: u32) -> Result<Encoder, DesktopError> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|error| DesktopError::new(format!("ffmpeg could not start: {error}")))?;
+            .map_err(|error| DesktopError::new(format!("{program} could not start: {error}")))?;
         let stdout = child
             .stdout
             .take()

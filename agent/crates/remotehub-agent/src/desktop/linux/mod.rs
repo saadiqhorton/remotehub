@@ -14,7 +14,9 @@
 pub mod capture;
 pub mod display;
 pub mod input;
+pub mod wayland;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,13 +37,20 @@ const MAX_RESTARTS_PER_TEN_SECONDS: usize = 5;
 
 /// Whether this host can share the desktop now. The error says what is missing.
 pub fn probe() -> Result<(), DesktopError> {
+    if wayland::is_session() {
+        return wayland::probe();
+    }
     capture::ffmpeg_capabilities()?;
     display::connect()?;
     Ok(())
 }
 
-/// Start capture and input for the signed-in user's X display.
-pub fn start(options: ScreenOptions) -> Result<(Session, ScreenInfo), DesktopError> {
+/// Start capture and input for the signed-in user's desktop: the portal on Wayland, else X11.
+/// `cancel` ends a consent dialog that is still waiting for an answer; X11 never waits on one.
+pub fn start(options: ScreenOptions, cancel: &AtomicBool) -> Result<(Session, ScreenInfo), DesktopError> {
+    if wayland::is_session() {
+        return wayland::start(options, cancel);
+    }
     capture::ffmpeg_capabilities()?;
     let (display, conn) = display::connect()?;
     let conn = Arc::new(conn);

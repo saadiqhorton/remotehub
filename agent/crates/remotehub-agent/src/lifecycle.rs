@@ -59,6 +59,20 @@ enum AuthFailure {
     Unauthorized,
 }
 
+/// A `screen.start` whose start is running on a worker thread (the consent wait can take minutes,
+/// so the connection loop must not block on it). Dropping it cancels the wait.
+struct PendingScreen {
+    id: Value,
+    receiver: Receiver<Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PendingScreen {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
 struct PendingOutboundCommand {
     request_id: Value,
     cancellation: commands::Cancellation,
@@ -435,7 +449,7 @@ struct Session<'a> {
     /// Starts sound capture for `audio.start` (tests substitute a fake recorder).
     start_audio: fn() -> io::Result<audio::Capture>,
     /// Starts the desktop stream for `screen.start` (tests substitute a fake backend).
-    start_screen: fn(desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>,
+    start_screen: fn(desktop::ScreenOptions, &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>,
 }
 
 impl<'a> Session<'a> {
@@ -612,6 +626,8 @@ impl<'a> Session<'a> {
         // Desktop stream for this connection (`screen.start`) and when it started. Dropping it stops
         // the encoder and releases any held keys, on `screen.stop`, a restart, or a lost connection.
         let mut screen: Option<(desktop::Session, Instant)> = None;
+        // A `screen.start` still waiting for its answer (for example the consent dialog).
+        let mut pending_screen: Option<PendingScreen> = None;
         loop {
             // Watch events go out between reads; a read wakes at most WATCH_POLL later.
             while let Ok(event) = events.try_recv() {
@@ -654,6 +670,34 @@ impl<'a> Session<'a> {
             if let Some(reason) = screen_ended {
                 screen = None;
                 transport.write_message(&protocol::screen_end_event(&reason))?;
+            }
+            // A screen start that finished on its worker thread: answer it, and keep the session.
+            let polled = pending_screen.as_ref().map(|pending| pending.receiver.try_recv());
+            match polled {
+                Some(Ok(outcome)) => {
+                    let finished = pending_screen.take().expect("a polled screen start is pending");
+                    let response = match outcome {
+                        Ok((session, info)) => {
+                            screen = Some((session, Instant::now()));
+                            Response::success(
+                                finished.id.clone(),
+                                Value::object(vec![
+                                    ("width", Value::Number(f64::from(info.width))),
+                                    ("height", Value::Number(f64::from(info.height))),
+                                    ("codec", Value::string(info.codec)),
+                                ]),
+                            )
+                        }
+                        Err(error) => Response::failure(finished.id.clone(), code::UNSUPPORTED, error.message),
+                    };
+                    transport.write_message(&response.to_value())?;
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    let finished = pending_screen.take().expect("a polled screen start is pending");
+                    let response = Response::failure(finished.id.clone(), code::UNSUPPORTED, "the screen could not be started");
+                    transport.write_message(&response.to_value())?;
+                }
+                Some(Err(mpsc::TryRecvError::Empty)) | None => {}
             }
             let command_result = if completed_response.is_none() {
                 pending_command.as_ref().map(|command| command.receiver.try_recv())
@@ -741,7 +785,7 @@ impl<'a> Session<'a> {
                 let incoming = if sound.is_some() || screen.is_some() {
                     // Wake often enough to forward each 20 ms chunk or video frame promptly.
                     transport.next_message_timeout(AUDIO_POLL)?
-                } else if pending_command.is_some() {
+                } else if pending_command.is_some() || pending_screen.is_some() {
                     transport.next_message_timeout(Duration::from_millis(50))?
                 } else if watches.is_watching() {
                     transport.next_message_timeout(WATCH_POLL)?
@@ -909,25 +953,30 @@ impl<'a> Session<'a> {
                 }
                 ClientMessage::ScreenStart { options } => {
                     screen = None; // a second start replaces the first; the old encoder stops first
-                    let response = match (self.start_screen)(*options) {
-                        Ok((session, info)) => {
-                            screen = Some((session, Instant::now()));
-                            Response::success(
-                                request.id.clone(),
-                                Value::object(vec![
-                                    ("width", Value::Number(f64::from(info.width))),
-                                    ("height", Value::Number(f64::from(info.height))),
-                                    ("codec", Value::string(info.codec)),
-                                ]),
-                            )
-                        }
-                        Err(error) => Response::failure(request.id.clone(), code::UNSUPPORTED, error.message),
-                    };
-                    transport.write_message(&response.to_value())?;
+                    if let Some(earlier) = pending_screen.take() {
+                        // Dropping it cancels that consent wait; its request is answered here.
+                        let response = Response::failure(earlier.id.clone(), code::UNSUPPORTED, "replaced by a newer screen.start");
+                        transport.write_message(&response.to_value())?;
+                    }
+                    // The start runs on its own thread: a consent dialog can take minutes, and the
+                    // connection must keep answering in the meantime.
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (sender, receiver) = mpsc::channel();
+                    let start = self.start_screen;
+                    let options = *options;
+                    let worker_cancel = Arc::clone(&cancel);
+                    std::thread::spawn(move || {
+                        let _ = sender.send(start(options, &worker_cancel));
+                    });
+                    pending_screen = Some(PendingScreen { id: request.id.clone(), receiver, cancel });
                     continue;
                 }
                 ClientMessage::ScreenStop => {
                     screen = None;
+                    if let Some(earlier) = pending_screen.take() {
+                        let response = Response::failure(earlier.id.clone(), code::UNSUPPORTED, "the screen was stopped before it started");
+                        transport.write_message(&response.to_value())?;
+                    }
                     transport.write_message(&Response::success(request.id.clone(), Value::object(vec![])).to_value())?;
                     continue;
                 }
@@ -1475,7 +1524,7 @@ mod tests {
         }
     }
 
-    fn fake_screen(options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+    fn fake_screen(options: desktop::ScreenOptions, _cancel: &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
         SCREEN_LOG.lock().unwrap().push(format!("start:{}:{}", options.max_width, options.max_fps));
         let key = desktop::AccessUnit { key: true, data: vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x65, 0x88] };
         let delta = desktop::AccessUnit { key: false, data: vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41, 0x9A] };
@@ -1486,11 +1535,11 @@ mod tests {
         Ok((desktop::Session::new(Box::new(screen), Box::new(FakeInput)), info))
     }
 
-    fn fake_failing_screen(_options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+    fn fake_failing_screen(_options: desktop::ScreenOptions, _cancel: &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
         Err(desktop::DesktopError::new("no graphical session for this user"))
     }
 
-    fn serve_scripted_screen(start_screen: fn(desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>) -> (Sender<Incoming>, Receiver<Value>, JoinHandle<Outcome>) {
+    fn serve_scripted_screen(start_screen: fn(desktop::ScreenOptions, &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError>) -> (Sender<Incoming>, Receiver<Value>, JoinHandle<Outcome>) {
         let (incoming_sender, incoming_receiver) = mpsc::channel();
         let (outgoing_sender, outgoing_receiver) = mpsc::channel();
         let server = thread::spawn(move || {
@@ -1505,6 +1554,35 @@ mod tests {
             session.serve_outbound_with_observer(&mut transport, execute_outbound_command, || {}).unwrap()
         });
         (incoming_sender, outgoing_receiver, server)
+    }
+
+    static START_GATE: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+    /// A start that waits for the test to release it, like a consent dialog would.
+    fn gated_screen(options: desktop::ScreenOptions, cancel: &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+        let gate = START_GATE.lock().unwrap().take().expect("a gate for this start");
+        let _ = gate.recv();
+        fake_screen(options, cancel)
+    }
+
+    #[test]
+    fn a_screen_start_that_waits_does_not_stop_the_connection_answering() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (release, gate) = mpsc::channel();
+        *START_GATE.lock().unwrap() = Some(gate);
+        let (to_agent, from_agent, server) = serve_scripted_screen(gated_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        // The start is still waiting for the gate; the connection must answer a ping now.
+        send_scripted_request(&to_agent, r#"{"id":"p1","op":"ping"}"#);
+        let pong = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("p1"));
+        assert_eq!(pong.get("ok"), Some(&Value::Bool(true)), "ping answered while the start waits: {pong:?}");
+        release.send(()).unwrap();
+        let started = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        assert_eq!(started.get("ok"), Some(&Value::Bool(true)), "the start answers once it finishes: {started:?}");
+        send_scripted_request(&to_agent, r#"{"id":"x1","op":"screen.stop"}"#);
+        next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("x1"));
+        drop(to_agent);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1571,7 +1649,7 @@ mod tests {
     fn a_screen_that_ends_on_its_own_says_so_and_releases_its_input() {
         let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         screen_log_take();
-        fn ending_screen(_options: desktop::ScreenOptions) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+        fn ending_screen(_options: desktop::ScreenOptions, _cancel: &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
             let screen = FakeScreen { frames: VecDeque::from(vec![desktop::ScreenEvent::End("ffmpeg stopped".to_string())]) };
             let info = desktop::ScreenInfo { width: 320, height: 240, codec: "avc1.42C00A".to_string() };
             Ok((desktop::Session::new(Box::new(screen), Box::new(FakeInput)), info))

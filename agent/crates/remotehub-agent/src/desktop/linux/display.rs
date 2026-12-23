@@ -225,12 +225,7 @@ pub fn connect() -> Result<(Display, Conn), DesktopError> {
         candidates.push((number, shared_files.clone()));
     }
 
-    let mut seen = Vec::new();
-    for (number, files) in candidates {
-        if seen.contains(&number) {
-            continue;
-        }
-        seen.push(number);
+    for (number, files) in unique_candidates(candidates) {
         match open(number, &files) {
             Ok((conn, auth)) => return Ok((Display { number, auth }, conn)),
             Err(reason) => problems.push(format!(":{number}: {reason}")),
@@ -253,6 +248,19 @@ pub fn connect() -> Result<(Display, Conn), DesktopError> {
         ));
     }
     Err(DesktopError::new(format!("could not connect to the X display: {}", problems.join("; "))))
+}
+
+/// Drop only exact repeats of a (display number, cookie files) pair, keeping the first. A display
+/// number seen twice with different cookie files is kept both times: the first may be a shared
+/// cookie that the server rejects while the second, from the server's own `-auth` file, works.
+fn unique_candidates(candidates: Vec<(u32, Vec<PathBuf>)>) -> Vec<(u32, Vec<PathBuf>)> {
+    let mut unique: Vec<(u32, Vec<PathBuf>)> = Vec::new();
+    for candidate in candidates {
+        if !unique.contains(&candidate) {
+            unique.push(candidate);
+        }
+    }
+    unique
 }
 
 fn current_uid() -> Option<u32> {
@@ -326,6 +334,15 @@ mod tests {
         let mut file = entry(256, b"host", b"0", b"MIT-MAGIC-COOKIE-1", &[1, 2, 3]);
         file.truncate(file.len() - 2);
         assert_eq!(xauth_lookup(&file, Family::LOCAL, b"host", 0), None);
+    }
+
+    #[test]
+    fn a_failed_shared_cookie_does_not_hide_the_server_cookie_for_the_same_display() {
+        let shared = vec![PathBuf::from("/home/u/.Xauthority")];
+        let server_files = vec![PathBuf::from("/run/user/1000/gdm/Xauthority"), PathBuf::from("/home/u/.Xauthority")];
+        let candidates = vec![(0, shared.clone()), (0, server_files.clone()), (0, shared.clone())];
+        let unique = unique_candidates(candidates);
+        assert_eq!(unique, vec![(0, shared), (0, server_files)], "same number, different cookies: both tried; exact repeats: once");
     }
 
     #[test]

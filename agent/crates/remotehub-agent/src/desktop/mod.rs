@@ -146,9 +146,10 @@ pub fn probe() -> Result<(), DesktopError> {
     platform::probe()
 }
 
-/// Start capture and input for the signed-in user's desktop.
-pub fn start(options: ScreenOptions) -> Result<(Session, ScreenInfo), DesktopError> {
-    platform::start(options)
+/// Start capture and input for the signed-in user's desktop. `cancel` ends a consent dialog that
+/// is still waiting; it is set when the stream is stopped or the connection is lost.
+pub fn start(options: ScreenOptions, cancel: &std::sync::atomic::AtomicBool) -> Result<(Session, ScreenInfo), DesktopError> {
+    platform::start(options, cancel)
 }
 
 /// Whether this build has a desktop backend at all.

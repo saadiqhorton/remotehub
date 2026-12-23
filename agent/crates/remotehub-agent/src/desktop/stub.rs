@@ -13,6 +13,6 @@ pub fn probe() -> Result<(), DesktopError> {
 }
 
 /// Always fails: there is no screen backend on this platform.
-pub fn start(_options: ScreenOptions) -> Result<(Session, ScreenInfo), DesktopError> {
+pub fn start(_options: ScreenOptions, _cancel: &std::sync::atomic::AtomicBool) -> Result<(Session, ScreenInfo), DesktopError> {
     Err(DesktopError::new(NOT_BUILT))
 }
