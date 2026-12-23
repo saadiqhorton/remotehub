@@ -28,6 +28,7 @@ pub fn pipeline(source: &str, output: (u32, u32), fps: u32) -> String {
         "{source} ! videoconvert ! videoscale ! video/x-raw,width={w},height={h} \
          ! videorate ! video/x-raw,framerate={fps}/1 \
          ! x264enc tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max={gop} aud=true \
+         pass=cbr bitrate={kbps} vbv-buf-capacity={vbv_ms} \
          ! h264parse config-interval=-1 \
          ! video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline \
          ! fdsink fd=1",
@@ -35,6 +36,8 @@ pub fn pipeline(source: &str, output: (u32, u32), fps: u32) -> String {
         h = output.1,
         fps = fps,
         gop = fps * 2,
+        kbps = crate::desktop::h264::VBV_MAXRATE_KBPS,
+        vbv_ms = crate::desktop::h264::VBV_BUFFER_MS,
     )
 }
 
@@ -155,6 +158,9 @@ mod tests {
             "speed-preset=ultrafast",
             "bframes=0",
             "key-int-max=30",
+            "pass=cbr",
+            "bitrate=8000",
+            "vbv-buf-capacity=512",
             "aud=true",
             "config-interval=-1",
             "stream-format=byte-stream,alignment=au,profile=baseline",
@@ -163,5 +169,29 @@ mod tests {
             assert!(text.contains(required), "missing {required} in {text}");
         }
         assert!(text.starts_with("videotestsrc ! videoconvert"), "{text}");
+    }
+    /// The production pipeline on full-HD snow (noise), real GStreamer; skipped without it. Every
+    /// access unit must fit the cap, or the browser would never get a picture.
+    #[test]
+    fn full_hd_noise_stays_under_the_access_unit_cap_with_gstreamer() {
+        let Ok(probe) = Command::new("gst-launch-1.0").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() else {
+            return;
+        };
+        if !probe.success() {
+            return;
+        }
+        let description = pipeline("videotestsrc pattern=snow num-buffers=90 is-live=false", (1920, 1080), 30);
+        let output = Command::new("gst-launch-1.0")
+            .arg("-q")
+            .args(description.split_whitespace())
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("gst-launch-1.0 runs");
+        assert!(output.status.success(), "pipeline failed: {}", String::from_utf8_lossy(&output.stderr));
+        let (units, keys, largest) = crate::desktop::h264::unit_summary(&output.stdout);
+        eprintln!("gstreamer 1080p noise: {units} units, {keys} key frames, largest {largest} bytes (cap {})", crate::desktop::h264::MAX_ACCESS_UNIT_BYTES);
+        assert!(keys >= 1, "a key frame came out");
+        assert!(largest <= crate::desktop::h264::MAX_ACCESS_UNIT_BYTES, "largest unit {largest} bytes is over the cap");
     }
 }

@@ -6,7 +6,9 @@
 // encoded access unit goes to the tab as one binary frame: 1 flags byte (bit 0 = key frame)
 // then the Annex-B bytes. Status goes to the tab as JSON text:
 //   {type:'format', width, height, codec}   frames follow in this format
-//   {type:'waiting', reason}                no agent connected for this computer (yet)
+//   {type:'waiting', reason}                no agent connected for this computer (yet), or
+//                                           reason 'consent': the start is waiting for the person
+//                                           at the computer to answer the portal dialog
 //   {type:'unavailable', reason}            the agent can't stream its screen; reason says why
 //   {type:'ended', reason}                  the capture stopped
 // Input flows the other way: {type:'input', events:[...]} is validated strictly here and
@@ -15,9 +17,19 @@
 // Only an agent that is authenticated (registry.onAuthenticated) gets requests; agents drop
 // requests that arrive before `authenticated`. Capture needs both the `screen.capture`
 // operation in the agent's hello and a live `desktop.nativeStream: true` report.
+//
+// A start is asked once per viewer and never repeated by this hub while it waits: the person at
+// the computer may take up to two minutes (the agent's consent wait), and a second start would
+// replace the first and show another dialog. A refusal, or no answer by START_TIMEOUT_MS, is shown
+// and not retried; the tab asks again only when the viewer reconnects. Leaving while waiting sends
+// `screen.stop`, which cancels the agent's wait.
 
 export const SCREEN_CLOSE = Object.freeze({ ORIGIN: 4403, AUTH: 4401, UNKNOWN_HOST: 4404, NOT_SET_UP: 4405 });
 export const SCREEN_OP = 'screen.capture';
+// The agent answers screen.start within its 120 s consent wait (plus a few seconds for the rest
+// of the start). Past this, the agent is treated as hung.
+export const START_TIMEOUT_MS = 135_000;
+const STOP_TIMEOUT_MS = 5000;
 export const SCREEN_LIMITS = Object.freeze({
   maxInputBytes: 16 * 1024, // one input message, as text
   maxEvents: 64, // per input message and per screen.input request (the contract's cap)
@@ -88,8 +100,8 @@ function describeEnd(detail) {
 }
 
 export class ScreenHub {
-  constructor({ registry, hostStatus, log = () => {}, startTimeoutMs = 10000, retryMs = 5000, slowBufferBytes = SCREEN_LIMITS.slowBufferBytes }) {
-    Object.assign(this, { registry, hostStatus, log, startTimeoutMs, retryMs, slowBufferBytes });
+  constructor({ registry, hostStatus, log = () => {}, startTimeoutMs = START_TIMEOUT_MS, slowBufferBytes = SCREEN_LIMITS.slowBufferBytes }) {
+    Object.assign(this, { registry, hostStatus, log, startTimeoutMs, slowBufferBytes });
     this.hosts = new Map(); // hostId -> { listeners: Map<ws, {needKey}>, state, agent, format, reason }
     // A new connection resets the capture state; it is asked to start only once authenticated.
     registry.observe?.((hostId, connected) => (connected ? this.agentConnected(hostId) : this.agentGone(hostId)));
@@ -99,7 +111,7 @@ export class ScreenHub {
   entry(hostId) {
     let entry = this.hosts.get(hostId);
     if (!entry) {
-      entry = { hostId, listeners: new Map(), state: 'idle', agent: null, format: null, reason: '', retry: null };
+      entry = { hostId, listeners: new Map(), state: 'idle', agent: null, format: null, reason: '' };
       this.hosts.set(hostId, entry);
     }
     return entry;
@@ -108,14 +120,12 @@ export class ScreenHub {
   agentConnected(hostId) {
     const entry = this.hosts.get(hostId);
     if (!entry) return;
-    clearTimeout(entry.retry);
     Object.assign(entry, { state: 'idle', agent: null, format: null, reason: '' });
   }
 
   agentGone(hostId) {
     const entry = this.hosts.get(hostId);
     if (!entry) return;
-    clearTimeout(entry.retry);
     Object.assign(entry, { state: 'idle', agent: null, format: null, reason: '' });
     this.broadcast(entry, { type: 'waiting', reason: 'no-agent' });
   }
@@ -130,6 +140,7 @@ export class ScreenHub {
     ws.on('close', () => this.leave(entry, ws));
     ws.on('error', () => {});
     if (entry.state === 'streaming') send(ws, { type: 'format', ...entry.format });
+    else if (entry.state === 'starting') send(ws, { type: 'waiting', reason: 'consent' });
     else if (entry.state === 'unavailable') send(ws, { type: 'unavailable', reason: entry.reason });
     else if (entry.state === 'ended') send(ws, { type: 'ended', reason: entry.reason });
     this.sync(hostId);
@@ -155,10 +166,10 @@ export class ScreenHub {
     const agent = this.registry.get(hostId);
     const connected = Boolean(agent && agent.authenticated && agent.ws.readyState === agent.ws.OPEN);
     if (!entry.listeners.size) {
+      // Also while starting: the stop cancels the agent's consent wait, so its dialog goes away.
       if ((entry.state === 'starting' || entry.state === 'streaming') && connected && entry.agent === agent) {
-        agent.request('screen.stop', {}, 5000).catch(() => {});
+        agent.request('screen.stop', {}, STOP_TIMEOUT_MS).catch(() => {});
       }
-      clearTimeout(entry.retry);
       this.hosts.delete(hostId);
       return;
     }
@@ -172,6 +183,8 @@ export class ScreenHub {
     }
     entry.state = 'starting';
     entry.agent = agent; // replies from any other (older) connection are ignored
+    // One request per viewer: nothing here asks again. A refusal, or no answer in time, is shown.
+    this.broadcast(entry, { type: 'waiting', reason: 'consent' });
     agent.request('screen.start', { maxWidth: 1920, maxFps: 30 }, this.startTimeoutMs).then((reply) => {
       if (this.hosts.get(hostId) !== entry || entry.agent !== agent || entry.state !== 'starting') return;
       const result = reply?.result;
@@ -184,16 +197,16 @@ export class ScreenHub {
       } else {
         this.unavailable(entry, reply?.ok ? 'The computer’s screen can’t be streamed: the agent reported an unusable picture format.' : describeFailure(reply?.error?.message));
       }
-    }).catch(() => {
-      if (this.hosts.get(hostId) !== entry || entry.agent !== agent) return;
-      entry.state = 'idle';
-      entry.agent = null;
+    }, (error) => {
+      if (this.hosts.get(hostId) !== entry || entry.agent !== agent || entry.state !== 'starting') return;
       if (this.registry.get(hostId) !== agent) return; // the agent went away; agentGone/agentConnected take it from here
-      // Still connected but no answer (busy with a long request, say): tell the tabs and try again.
-      this.broadcast(entry, { type: 'waiting', reason: 'no-agent-answer' });
-      clearTimeout(entry.retry);
-      entry.retry = setTimeout(() => { if (this.hosts.get(hostId) === entry && entry.state === 'idle') this.sync(hostId); }, this.retryMs);
-      entry.retry.unref?.();
+      if (/timed out/i.test(String(error?.message))) {
+        // Hung, or the person never answered. Stop the agent's wait so no dialog is left behind.
+        agent.request('screen.stop', {}, STOP_TIMEOUT_MS).catch(() => {});
+        this.unavailable(entry, 'The RemoteHub agent on this computer didn’t answer in time. Reconnect to try again.');
+        return;
+      }
+      this.unavailable(entry, describeFailure(error?.message));
     });
   }
 

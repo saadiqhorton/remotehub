@@ -125,7 +125,8 @@ export async function createServer(config, { log = console.log } = {}) {
   const sound = new SoundHub({ registry, log });
   const screenSockets = new Set();
   const hostStatus = new HostStatus();
-  const screen = new ScreenHub({ registry, hostStatus, log });
+  // screenStartTimeoutMs is for tests only (unset in production, so START_TIMEOUT_MS applies).
+  const screen = new ScreenHub({ registry, hostStatus, log, startTimeoutMs: config.screenStartTimeoutMs });
   const guacd = createGuacdHealth(config.guacd ?? { enabled: false });
   // SAA-305: which desktop protocols guacd can actually serve (vnc/rdp plugin present).
   const protocolSupport = config.protocolSupport ?? createProtocolSupport(config.guacd ?? { enabled: false });

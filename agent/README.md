@@ -227,9 +227,8 @@ the stream as not built yet, so they never advertise it.
 - `ffmpeg` on the service's PATH, built with `libx264` and `x11grab` (`ffmpeg -encoders` lists
   libx264 and `-devices` lists x11grab). Debian and Ubuntu: `sudo apt install ffmpeg`.
 - The XTEST extension on the X server (enabled by default on Xorg and Xvfb).
-- A Wayland session is not supported yet. On GNOME or KDE Wayland the only X display is Xwayland,
-  which shows X applications but not the desktop, so the agent says so and does not offer the
-  stream. A Wayland backend would be a second implementation in `desktop/linux`.
+- On a Wayland session the stream uses the desktop portal instead of X11. See
+  [Wayland: consent and the restore token](#wayland-consent-and-the-restore-token).
 
 **Checked on:** Debian 12 (bookworm) in a container, with ffmpeg 5.1.9 (libx264, x11grab),
 Xvfb 21 and Xephyr 21 (`-resizeable`), and x11rb 0.13. Not checked on a real graphical login
@@ -244,7 +243,11 @@ Xvfb 21 and Xephyr 21 (`-resizeable`), and x11rb 0.13. Not checked on a real gra
   restarts at the new size and is scaled to the stream size, so the picture stretches when the
   aspect ratio changes. The contract has no event for a new stream size.
 - Queue: at most about one second of frames waits for the connection. When it is full, or a
-  frame is larger than 700 KiB, everything up to the next key frame is dropped.
+  frame is larger than 700 KiB, everything up to the next key frame is dropped. If three key
+  frames in a row are that large, the stream ends with a plain-words reason instead of showing
+  "Loading the screen…" forever.
+- Rate: both encoders (ffmpeg `libx264` and GStreamer `x264enc`) run at 8 Mbit/s with a 512 KiB
+  VBV buffer, so a key frame stays under the 700 KiB cap even for full-screen noise at 1080p.
 - Input: each `screen.input` batch is validated and resolved in full before any event is sent.
   Keys are looked up by keysym in the server's own keymap (the key's unshifted US-layout
   character), so letters and digits type correctly on any layout whose characters the server
@@ -274,6 +277,26 @@ The end-to-end run starts the real agent binary against a local WebSocket server
 received H.264 with ffprobe and ffmpeg, samples pixels where a known white window must be (and is not outside it), and
 reads the events an `xev` window logs (keys, a click, a shifted key, and a key held across
 the disconnect). The resize check needs `Xephyr -resizeable` on a host display and `xdotool`.
+
+### Wayland: consent and the restore token
+
+On Wayland the agent asks the desktop portal (xdg-desktop-portal RemoteDesktop and ScreenCast).
+The first start shows a dialog on the computer, and the person there must click Allow.
+
+- **One request, one dialog.** The agent waits at most 120 seconds for the answer, for the
+  whole start. A refusal or a timeout is reported to the viewer and is not retried. A viewer
+  asks again only by reconnecting. Closing the Desktop tab (or the last viewer leaving) while
+  the dialog is up cancels the request, and the dialog goes away.
+- **Memory only by default.** The portal's restore token lets a later start skip the dialog. It
+  is kept in the agent's memory for the life of the process, so reconnects do not ask again. It
+  is not written to disk, and an existing `~/.remotehub/desktop-restore-token` file is not read,
+  because a token in that file would allow remote control with no dialog.
+- **Opt-in persistence.** To keep the token across agent restarts, set the agent's environment
+  variable `REMOTEHUB_DESKTOP_PERSIST_RESTORE=1` (only the value `1` counts; it is off by
+  default). The token is then written to `~/.remotehub/desktop-restore-token` (0600, in a 0700
+  directory) and read at the first start. It is deleted when the portal returns no new token.
+  Turning the variable off stops reading and writing the file; delete the file yourself if you
+  no longer want it.
 
 ## Idle resource usage
 

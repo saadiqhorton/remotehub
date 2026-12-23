@@ -12,7 +12,7 @@ export const STREAM_MESSAGES = Object.freeze({
   noDecoder: 'This browser can’t show the computer’s screen. Try a recent version of Chrome or Edge.',
   codec: 'This browser can’t decode the computer’s screen (H.264). Try a recent version of Chrome or Edge.',
   waiting: 'Waiting for the RemoteHub agent on this computer to connect…',
-  busy: 'The RemoteHub agent on this computer is busy. Trying again…',
+  consent: 'Asking the person at this computer to allow screen sharing. A dialog is waiting on that computer: someone there needs to click Allow. This can take up to two minutes.',
   dropped: 'The connection to the computer’s screen ended. Click Reconnect to try again.',
   decode: 'The computer’s screen couldn’t be decoded. Click Reconnect to try again.',
   origin: 'RemoteHub didn’t accept this page’s address. Open RemoteHub from its usual address, or ask whoever set it up to add this address.',
@@ -151,6 +151,8 @@ export class NativeStreamView {
       this.socket = null;
       this.stopDecoding();
       if (this.closing) return;
+      // The server said why it ended (`ended`, e.g. another tab took over) just before closing: keep that reason.
+      if (this.serverSaidWhy) { this.serverSaidWhy = false; return; }
       const status = closeStatus(event?.code, event?.reason);
       if (status) return this.report(status.state, status.reason, status.message);
       this.report('disconnected', 'dropped', STREAM_MESSAGES.dropped);
@@ -164,7 +166,8 @@ export class NativeStreamView {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'format') return this.onFormat(message);
     if (message.type === 'waiting') {
-      return this.report('waiting', 'no-agent', message.reason === 'no-agent-answer' ? STREAM_MESSAGES.busy : STREAM_MESSAGES.waiting);
+      if (message.reason === 'consent') return this.report('waiting', 'consent', STREAM_MESSAGES.consent);
+      return this.report('waiting', 'no-agent', STREAM_MESSAGES.waiting);
     }
     if (message.type === 'unavailable') {
       this.stopDecoding();
@@ -172,6 +175,7 @@ export class NativeStreamView {
     }
     if (message.type === 'ended') {
       this.stopDecoding();
+      this.serverSaidWhy = true;
       return this.report('disconnected', 'ended', plainText(message.reason) || STREAM_MESSAGES.dropped);
     }
   }

@@ -151,13 +151,16 @@ impl Portal {
     /// Asks the person to allow screen and keyboard/pointer sharing, and waits for the answer.
     /// `restore` is a token from an earlier grant; when the portal accepts it, no dialog appears.
     /// `cancel` ends the wait early (the Request is closed, so the dialog goes away).
+    /// The whole grant gets one CONSENT_TIMEOUT, counted from this call: a silent portal cannot
+    /// hold the start past that, whichever of its requests it is stuck on.
     pub fn request_grant(&self, restore: Option<&str>, cancel: &AtomicBool) -> Result<Grant, DesktopError> {
+        let deadline = Instant::now() + CONSENT_TIMEOUT;
         let session_token = next_token("session");
         let created = self.request(REMOTE, "CreateSession", |token| {
             let mut options = options_with(token);
             options.insert("session_handle_token", Value::from(session_token.clone()));
             (options,)
-        }, cancel)?;
+        }, cancel, deadline)?;
         let session_path = created
             .results
             .get("session_handle")
@@ -176,7 +179,7 @@ impl Portal {
                 options.insert("restore_token", Value::from(restore.to_string()));
             }
             (session.clone(), options)
-        }, cancel);
+        }, cancel, deadline);
         check_answer(&selected?, "choosing keyboard and mouse control")?;
 
         // ScreenCast sources on the same session. Persistence is not set here: the spec says a
@@ -188,13 +191,13 @@ impl Portal {
             options.insert("multiple", Value::from(false));
             options.insert("cursor_mode", Value::from(cursor));
             (session.clone(), options)
-        }, cancel);
+        }, cancel, deadline);
         check_answer(&sources?, "choosing which screen to share")?;
 
         // Start: the consent dialog. This is the answer that waits on the person.
         let started = self.request(REMOTE, "Start", |token| {
             (session.clone(), String::new(), options_with(token))
-        }, cancel)?;
+        }, cancel, deadline)?;
         match started.response {
             0 => {}
             1 => return Err(DesktopError::new("the person on this computer declined screen and keyboard sharing")),
@@ -235,7 +238,7 @@ impl Portal {
 
     /// Calls a portal method that returns a Request handle, then waits for its Response.
     /// The handle is predicted from `handle_token`, so the subscription is in place first.
-    fn request<B, F>(&self, interface: &str, method: &str, body: F, cancel: &AtomicBool) -> Result<Answer, DesktopError>
+    fn request<B, F>(&self, interface: &str, method: &str, body: F, cancel: &AtomicBool, deadline: Instant) -> Result<Answer, DesktopError>
     where
         F: FnOnce(&str) -> B,
         B: zbus::zvariant::export::serde::Serialize + zbus::zvariant::DynamicType,
@@ -255,7 +258,7 @@ impl Portal {
             // The spec allows a different handle; subscribe to it as the spec recommends.
             subscription = self.subscribe(handle.as_str())?;
         }
-        match wait_for_response(&mut subscription, cancel) {
+        match wait_for_response(&mut subscription, cancel, deadline) {
             Wait::Answered(message) => {
                 let (response, results): (u32, HashMap<String, OwnedValue>) = message
                     .body()
@@ -300,10 +303,9 @@ enum Wait {
     Closed,
 }
 
-/// Waits for the next Response on `stream`, checking `cancel` and the consent deadline between
-/// short ticks. The wait never blocks other traffic on the connection.
-fn wait_for_response(stream: &mut zbus::SignalStream<'static>, cancel: &AtomicBool) -> Wait {
-    let deadline = Instant::now() + CONSENT_TIMEOUT;
+/// Waits for the next Response on `stream`, checking `cancel` and `deadline` between short ticks.
+/// The wait never blocks other traffic on the connection.
+fn wait_for_response(stream: &mut zbus::SignalStream<'static>, cancel: &AtomicBool, deadline: Instant) -> Wait {
     async_io::block_on(async {
         loop {
             if cancel.load(Ordering::SeqCst) {

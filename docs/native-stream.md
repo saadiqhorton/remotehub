@@ -8,8 +8,20 @@ agent. Video is H.264 over the existing agent WebSocket, decoded with WebCodecs
 
 - `screen.start` `{maxWidth?: 1920, maxFps?: 30}` → `{width, height, codec}`; `codec` is a
   WebCodecs string such as `avc1.42E01F`. Errors are plain words safe to show the user.
-  A second start replaces the first.
-- `screen.stop` `{}` → `{}`. Also implied when the connection ends.
+  A second start replaces the first (and cancels its wait).
+  - **Consent wait (Wayland).** The start may wait for the person at the computer to answer
+    the desktop portal's dialog. The agent waits at most 120 s for the whole start (its
+    `CONSENT_TIMEOUT`, counted from the start of the portal request) and then answers with an
+    error. A refusal answers with an error such as "the person on this computer declined …".
+    The server sends one start per viewer and never repeats it while it waits. The server
+    gives the agent 135 s (`START_TIMEOUT_MS` in `server/desktop-screen.js`) before it treats
+    the agent as hung. A refusal or a timeout is shown to the viewer and is not retried; the
+    viewer asks again only by reconnecting. A timeout also sends `screen.stop`.
+  - The restore token that lets a later start skip the dialog is kept in the agent's memory
+    only, unless the agent is started with `REMOTEHUB_DESKTOP_PERSIST_RESTORE=1` (see
+    `agent/README.md`). Nothing is written to disk by default.
+- `screen.stop` `{}` → `{}`. Also implied when the connection ends. It cancels a start that is
+  still waiting: the agent closes the portal request, so the dialog on the computer goes away.
 - `screen.input` `{events: [...]}` (at most 64) → `{}`. Ignored with an error when no screen
   capture is running. Events:
   - `{"k":"move","x":0..1,"y":0..1}` (fractions of the captured screen)
@@ -38,7 +50,8 @@ Same session and origin checks as `/ws/desktop-sound`; also requires the host's 
 capability. One viewer per computer; a new one takes over and the old one is told.
 
 - server → browser, JSON text: `{type:'format', width, height, codec}`,
-  `{type:'waiting', reason}`, `{type:'unavailable', reason}`, `{type:'ended', reason}`
+  `{type:'waiting', reason}` (reason `no-agent`, or `consent` while the person at the computer
+  is asked to allow the stream), `{type:'unavailable', reason}`, `{type:'ended', reason}`
 - server → browser, binary: 1 byte flags (bit 0 = key frame) followed by the access unit
 - browser → server, JSON text: `{type:'input', events:[...]}` (validated, forwarded as `screen.input`)
 

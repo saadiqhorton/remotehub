@@ -50,28 +50,44 @@ pub fn ffmpeg_args(display: &str, input: (u32, u32), output: (u32, u32), fps: u3
         args.push("-vf".into());
         args.push(format!("scale={}:{}", output.0, output.1));
     }
-    args.extend(
-        [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-profile:v",
-            "baseline",
-            "-pix_fmt",
-            "yuv420p",
-            "-bf",
-            "0",
-            "-aud",
-            "1",
-            "-x264-params",
-            "repeat-headers=1",
-        ]
-        .iter()
-        .map(|arg| arg.to_string()),
-    );
+    args.extend(x264_args(fps));
+    args
+}
+
+/// The libx264 options shared by the ffmpeg grab and the test encodes: the encoder part of
+/// [`ffmpeg_args`], from the codec to the output. Pure.
+///
+/// The rate control bounds every access unit. Without it, x264 spends whatever a noisy full-screen
+/// picture needs on a key frame (over 1 MiB at 1080p), and the browser never gets a picture. The
+/// VBV buffer caps one key frame at about its size; see `desktop::h264::VBV_BUFSIZE_KBIT`.
+pub fn x264_args(fps: u32) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-bf",
+        "0",
+        "-aud",
+        "1",
+        "-x264-params",
+        "repeat-headers=1",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    args.extend([
+        "-maxrate".to_string(),
+        format!("{}k", crate::desktop::h264::VBV_MAXRATE_KBPS),
+        "-bufsize".to_string(),
+        format!("{}k", crate::desktop::h264::VBV_BUFSIZE_KBIT),
+    ]);
     args.push("-g".into());
     args.push((fps * 2).to_string());
     args.extend(["-f", "h264", "pipe:1"].iter().map(|arg| arg.to_string()));
@@ -277,5 +293,33 @@ mod tests {
         if let Ok(encoder) = Encoder::spawn(&display, (320, 240), (320, 240), 5) {
             assert!(encoder.wait_for_profile().is_err());
         }
+    }
+    #[test]
+    fn the_grab_is_rate_limited_so_a_key_frame_fits_the_cap() {
+        let joined = ffmpeg_args(":0", (1920, 1080), (1920, 1080), 30).join(" ");
+        assert!(joined.contains("-maxrate 8000k -bufsize 4096k"), "{joined}");
+    }
+
+    /// Encodes three seconds of full-HD noise with the production libx264 options (ffmpeg present
+    /// only; skipped without it) and checks that every access unit fits the cap.
+    #[test]
+    fn full_hd_noise_stays_under_the_access_unit_cap_with_ffmpeg() {
+        let Ok(probe) = Command::new("ffmpeg").arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() else {
+            return;
+        };
+        if !probe.success() {
+            return;
+        }
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=gray:s=1920x1080:r=30", "-vf", "noise=alls=100:allf=t", "-t", "3"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        args.extend(x264_args(30));
+        let output = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).stderr(Stdio::piped()).output().expect("ffmpeg runs");
+        assert!(output.status.success(), "ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
+        let (units, keys, largest) = crate::desktop::h264::unit_summary(&output.stdout);
+        eprintln!("ffmpeg 1080p noise: {units} units, {keys} key frames, largest {largest} bytes (cap {})", crate::desktop::h264::MAX_ACCESS_UNIT_BYTES);
+        assert!(keys >= 1, "a key frame came out");
+        assert!(largest <= crate::desktop::h264::MAX_ACCESS_UNIT_BYTES, "largest unit {largest} bytes is over the cap");
     }
 }

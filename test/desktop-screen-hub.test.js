@@ -12,7 +12,8 @@ class FakeSocket extends EventEmitter {
   close(code, reason) { this.closed = { code, reason }; this.readyState = 3; this.emit('close'); }
 }
 
-function setup() {
+// `retryMs` is short on purpose: a hub that retried a silent start would show it within the test's window.
+function setup({ startTimeoutMs = 60_000 } = {}) {
   const observers = [];
   const authObservers = [];
   const records = new Map();
@@ -22,11 +23,19 @@ function setup() {
     get: (hostId) => records.get(hostId) ?? null,
   };
   const hostStatus = { reports: () => [{ source: 'registered', capabilities: { desktop: { nativeStream: true } } }] };
-  const hub = new ScreenHub({ registry, hostStatus, retryMs: 10_000, slowBufferBytes: SCREEN_LIMITS.slowBufferBytes });
+  const hub = new ScreenHub({ registry, hostStatus, startTimeoutMs, retryMs: 50, slowBufferBytes: SCREEN_LIMITS.slowBufferBytes });
   const agent = { ws: new FakeSocket(), hello: { operations: ['screen.capture'] }, authenticated: false, requests: [], starts: [] };
-  agent.request = (op, params) => new Promise((resolve) => { agent.requests.push({ op, params, resolve }); });
+  // Like AgentRegistry.request: no answer within timeoutMs rejects, and the request is not answered later.
+  agent.request = (op, params, timeoutMs) => new Promise((resolve, reject) => {
+    const entry = { op, params, resolve: (reply) => { clearTimeout(timer); resolve(reply); } };
+    const timer = timeoutMs ? setTimeout(() => reject(new Error('Host agent request timed out.')), timeoutMs) : null;
+    timer?.unref?.(); // a test that never answers must not keep the process alive
+    agent.requests.push(entry);
+  });
   return { hub, registry, records, observers, authObservers, agent };
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const messages = (tab) => tab.sent.map((raw) => JSON.parse(raw));
 
 // The registry's order: observers are told of a connection, then (after `authenticated`) the
 // authenticated observers. Nothing may be sent to the agent before the second step.
@@ -107,4 +116,62 @@ test('parseScreenEvents accepts exactly the contract events and refuses everythi
   for (const events of refused) assert.equal(parseScreenEvents(events), null, JSON.stringify(events));
   const json = JSON.parse('[{"k":"key","code":"KeyA","down":true,"__proto__":{"admin":true}}]');
   assert.equal(parseScreenEvents(json), null, 'an extra key (even __proto__) is refused');
+});
+
+// The person at the computer may take up to two minutes to answer the consent dialog, so a start
+// is asked once per viewer and never repeated by the server while it waits.
+test('a start nobody answers is asked once, the agent is told to stop, and the tab is told in plain words', async () => {
+  const env = setup({ startTimeoutMs: 100 });
+  const tab = new FakeSocket();
+  env.hub.attach(tab, 'h5');
+  connect(env, 'h5');
+  authenticate(env, 'h5');
+  assert.deepEqual(messages(tab).at(-1), { type: 'waiting', reason: 'consent' }, 'the tab is told the person is being asked');
+  await sleep(400); // well past the timeout and several retry periods
+  assert.deepEqual(env.agent.requests.map((r) => r.op), ['screen.start', 'screen.stop'], 'one start, then a stop that cancels the agent’s wait');
+  const last = messages(tab).at(-1);
+  assert.equal(last.type, 'unavailable');
+  assert.match(last.reason, /didn’t answer in time/);
+});
+
+test('a refused consent is shown in plain words and is not asked again', async () => {
+  const env = setup();
+  const tab = new FakeSocket();
+  env.hub.attach(tab, 'h6');
+  connect(env, 'h6');
+  authenticate(env, 'h6');
+  env.agent.requests[0].resolve({ ok: false, error: { message: 'the person on this computer declined screen and keyboard sharing' } });
+  await sleep(200);
+  assert.deepEqual(env.agent.requests.map((r) => r.op), ['screen.start'], 'no second start after a refusal');
+  assert.equal(messages(tab).at(-1).type, 'unavailable');
+  assert.match(messages(tab).at(-1).reason, /declined screen and keyboard sharing/);
+});
+
+test('a tab that opens while the person is asked is told the same, and adds no request', async () => {
+  const env = setup();
+  const first = new FakeSocket();
+  env.hub.attach(first, 'h7');
+  connect(env, 'h7');
+  authenticate(env, 'h7');
+  const second = new FakeSocket();
+  env.hub.attach(second, 'h7'); // takes over from the first tab
+  assert.equal(messages(first).at(-1).type, 'ended', 'the first tab is told it was taken over');
+  assert.deepEqual(messages(second).at(-1), { type: 'waiting', reason: 'consent' });
+  await tick();
+  assert.deepEqual(env.agent.requests.map((r) => r.op), ['screen.start'], 'still one request');
+});
+
+test('the last tab leaving while the person is asked stops the agent’s wait; a late answer is ignored', async () => {
+  const env = setup();
+  const tab = new FakeSocket();
+  env.hub.attach(tab, 'h8');
+  connect(env, 'h8');
+  authenticate(env, 'h8');
+  tab.close(1000, 'bye');
+  assert.deepEqual(env.agent.requests.map((r) => r.op), ['screen.start', 'screen.stop']);
+  const sentBefore = tab.sent.length;
+  env.agent.requests[0].resolve({ ok: true, result: { width: 2, height: 2, codec: 'avc1.42E01F' } });
+  await tick();
+  assert.equal(tab.sent.length, sentBefore, 'nothing is sent to a tab that left');
+  assert.equal(env.agent.requests.length, 2, 'the late answer starts nothing');
 });

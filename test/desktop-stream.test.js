@@ -170,12 +170,14 @@ test('a codec this browser cannot decode is refused in plain words', async () =>
   assert.equal(env.socket().closedWith[0], 1000, 'the socket is closed, not left open');
 });
 
-test('the server’s words reach the tab: waiting, busy, unavailable and ended', async () => {
+test('the server’s words reach the tab: waiting, asking the person at the computer, unavailable and ended', async () => {
   const env = await liveView();
   env.socket().text({ type: 'waiting', reason: 'no-agent' });
   assert.deepEqual(env.statuses.at(-1), { state: 'waiting', reason: 'no-agent', message: STREAM_MESSAGES.waiting });
-  env.socket().text({ type: 'waiting', reason: 'no-agent-answer' });
-  assert.equal(env.statuses.at(-1).message, STREAM_MESSAGES.busy);
+  env.socket().text({ type: 'waiting', reason: 'consent' });
+  assert.deepEqual(env.statuses.at(-1), { state: 'waiting', reason: 'consent', message: STREAM_MESSAGES.consent });
+  assert.match(STREAM_MESSAGES.consent, /person at this computer/);
+  assert.match(STREAM_MESSAGES.consent, /Allow/);
   env.socket().text({ type: 'unavailable', reason: 'The RemoteHub agent on this computer is too old to stream its screen. Update it to the latest version.' });
   assert.equal(env.statuses.at(-1).state, 'unavailable');
   assert.match(env.statuses.at(-1).message, /too old/);
@@ -184,6 +186,14 @@ test('the server’s words reach the tab: waiting, busy, unavailable and ended',
   // Plain text only: a reason with markup is shown as text, and control characters are dropped.
   env.socket().text({ type: 'unavailable', reason: '<img src=x>\u0007' });
   assert.equal(env.statuses.at(-1).message, '<img src=x>', 'control characters dropped, text kept as text');
+});
+
+test('a takeover says why, and the close that follows does not replace the reason', async () => {
+  const env = await liveView();
+  const reason = 'Another tab took over this computer’s screen.';
+  env.socket().text({ type: 'ended', reason });
+  env.socket().shut(1000, 'taken over');
+  assert.deepEqual(env.statuses.at(-1), { state: 'disconnected', reason: 'ended', message: reason }, 'the server’s reason stays on screen');
 });
 
 test('close codes from the server map to plain words; a dropped socket says so', async () => {

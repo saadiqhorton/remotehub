@@ -1585,6 +1585,80 @@ mod tests {
         server.join().unwrap();
     }
 
+    static CANCEL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A start like a consent wait: it holds until its cancel flag is set, then fails as the
+    /// Wayland backend does when cancelled. CANCEL_SEEN records that the cancel really arrived.
+    fn waiting_screen(_options: desktop::ScreenOptions, cancel: &AtomicBool) -> Result<(desktop::Session, desktop::ScreenInfo), desktop::DesktopError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !cancel.load(Ordering::SeqCst) {
+            return Err(desktop::DesktopError::new("the test never cancelled the start"));
+        }
+        CANCEL_SEEN.store(true, Ordering::SeqCst);
+        Err(desktop::DesktopError::new("screen sharing was stopped before the person on this computer answered"))
+    }
+
+    fn wait_for_cancel_seen() -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !CANCEL_SEEN.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        CANCEL_SEEN.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn screen_stop_cancels_a_start_that_waits_for_consent() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        CANCEL_SEEN.store(false, Ordering::SeqCst);
+        let (to_agent, from_agent, server) = serve_scripted_screen(waiting_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        send_scripted_request(&to_agent, r#"{"id":"x1","op":"screen.stop"}"#);
+        // The cancelled start is answered as stopped, then the stop itself is answered. next_matching
+        // drops what it skips, so the start's answer is taken first.
+        let started = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        assert_eq!(started.get("ok"), Some(&Value::Bool(false)), "the cancelled start fails: {started:?}");
+        assert!(
+            format!("{started:?}").contains("stopped before"),
+            "the reason says the start was stopped: {started:?}"
+        );
+        let stopped = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("x1"));
+        assert_eq!(stopped.get("ok"), Some(&Value::Bool(true)), "screen.stop answers at once: {stopped:?}");
+        assert!(wait_for_cancel_seen(), "the backend’s wait saw the cancel (the consent request is closed)");
+        drop(to_agent);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_lost_connection_cancels_a_start_that_waits_for_consent() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        CANCEL_SEEN.store(false, Ordering::SeqCst);
+        let (to_agent, _from_agent, server) = serve_scripted_screen(waiting_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        std::thread::sleep(Duration::from_millis(50));
+        drop(to_agent); // the peer goes away while the person is being asked
+        server.join().unwrap();
+        assert!(wait_for_cancel_seen(), "the wait is cancelled with the connection");
+    }
+
+    #[test]
+    fn a_second_start_cancels_the_first_wait_and_asks_once_more() {
+        let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        CANCEL_SEEN.store(false, Ordering::SeqCst);
+        let (to_agent, from_agent, server) = serve_scripted_screen(waiting_screen);
+        send_scripted_request(&to_agent, r#"{"id":"s1","op":"screen.start"}"#);
+        send_scripted_request(&to_agent, r#"{"id":"s2","op":"screen.start"}"#);
+        // The first wait is answered as replaced; the second is still waiting for its answer.
+        let replaced = next_matching(&from_agent, |v| v.get("id").and_then(Value::as_str) == Some("s1"));
+        assert_eq!(replaced.get("ok"), Some(&Value::Bool(false)));
+        assert!(format!("{replaced:?}").contains("replaced by a newer"), "{replaced:?}");
+        assert!(wait_for_cancel_seen(), "the first wait was cancelled, so its dialog goes away");
+        drop(to_agent);
+        server.join().unwrap();
+    }
+
     #[test]
     fn outbound_screen_streams_frames_takes_input_and_releases_on_stop() {
         let _serial = SCREEN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -13,6 +13,19 @@ use super::ScreenEvent;
 /// stream waits for the next key frame.
 pub const MAX_ACCESS_UNIT_BYTES: usize = 700 * 1024;
 
+/// Rate control both encoders run with (ffmpeg `-maxrate`/`-bufsize`, GStreamer `bitrate` and
+/// `vbv-buf-capacity`). The VBV buffer is 4096 kbit (512 KiB), so one key frame stays under
+/// [`MAX_ACCESS_UNIT_BYTES`] even for noise at 1080p; 8 Mbit/s keeps ordinary desktop pictures sharp.
+pub const VBV_MAXRATE_KBPS: u32 = 8000;
+pub const VBV_BUFSIZE_KBIT: u32 = 4096;
+/// The same buffer in milliseconds at `VBV_MAXRATE_KBPS` (4096 / 8000 s).
+pub const VBV_BUFFER_MS: u32 = 512;
+
+/// How many key frames in a row may be too large before the capture is called stopped. The viewer
+/// then gets a plain-words reason instead of "Loading the screen…" forever.
+pub const OVERSIZE_KEY_FRAMES_GIVE_UP: u32 = 3;
+const TOO_LARGE_REASON: &str = "its pictures are too large to send, so the screen is too detailed for this stream and no picture can be shown. Try a plainer background or a smaller window.";
+
 const NAL_SPS: u8 = 7;
 const NAL_IDR: u8 = 5;
 const NAL_AUD: u8 = 9;
@@ -146,6 +159,8 @@ pub struct FrameQueue {
     /// True until a key frame arrives; delta frames are dropped meanwhile.
     waiting_for_key: bool,
     dropped: u64,
+    /// Key frames in a row that were too large to send, with nothing queued in between.
+    oversize_keys: u32,
     end: Option<String>,
     end_delivered: bool,
     profile: Option<Profile>,
@@ -159,6 +174,7 @@ impl FrameQueue {
             capacity: fps.max(1) as usize,
             waiting_for_key: true,
             dropped: 0,
+            oversize_keys: 0,
             end: None,
             end_delivered: false,
             profile: None,
@@ -184,6 +200,12 @@ impl FrameQueue {
         if unit.data.len() > MAX_ACCESS_UNIT_BYTES {
             self.dropped += 1;
             self.waiting_for_key = true;
+            if unit.key {
+                self.oversize_keys += 1;
+                if self.oversize_keys >= OVERSIZE_KEY_FRAMES_GIVE_UP {
+                    self.finish(TOO_LARGE_REASON.to_string());
+                }
+            }
             return;
         }
         if self.waiting_for_key && !unit.key {
@@ -200,6 +222,7 @@ impl FrameQueue {
             }
         }
         self.waiting_for_key = false;
+        self.oversize_keys = 0;
         self.frames.push_back(unit);
     }
 
@@ -223,6 +246,17 @@ impl FrameQueue {
         self.end_delivered = true;
         Some(ScreenEvent::End(end))
     }
+}
+
+/// For tests that encode for real: (units, key frames, largest unit in bytes) of an Annex-B stream.
+#[cfg(test)]
+pub fn unit_summary(stream: &[u8]) -> (usize, usize, usize) {
+    let mut splitter = AccessUnitSplitter::new();
+    let mut units = splitter.push(stream);
+    units.extend(splitter.finish());
+    let keys = units.iter().filter(|unit| unit.key).count();
+    let largest = units.iter().map(|unit| unit.data.len()).max().unwrap_or(0);
+    (units.len(), keys, largest)
 }
 
 #[cfg(test)]
@@ -405,5 +439,53 @@ mod tests {
         queue.set_profile([1, 2, 3]);
         queue.set_profile([9, 9, 9]);
         assert_eq!(queue.profile(), Some([1, 2, 3]));
+    }
+
+    fn oversize_key() -> AccessUnit {
+        AccessUnit { key: true, data: vec![0; MAX_ACCESS_UNIT_BYTES + 1] }
+    }
+
+    fn small_delta() -> AccessUnit {
+        AccessUnit { key: false, data: vec![0; 64] }
+    }
+
+    #[test]
+    fn key_frames_too_large_to_send_end_the_stream_in_plain_words() {
+        let mut queue = FrameQueue::new(30);
+        for _ in 0..OVERSIZE_KEY_FRAMES_GIVE_UP - 1 {
+            queue.push(oversize_key());
+            queue.push(small_delta()); // waits for a key frame, so it is dropped
+            assert!(queue.pop().is_none(), "a few seconds of drops are allowed before the stream is called stopped");
+        }
+        queue.push(oversize_key());
+        match queue.pop() {
+            Some(ScreenEvent::End(reason)) => {
+                assert!(reason.contains("too large to send"), "{reason}");
+                assert!(!reason.contains("Loading"), "{reason}");
+            }
+            other => panic!("expected the end, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_picture_that_gets_through_resets_the_count_of_oversize_key_frames() {
+        let mut queue = FrameQueue::new(30);
+        for _ in 0..OVERSIZE_KEY_FRAMES_GIVE_UP * 3 {
+            queue.push(oversize_key());
+            queue.push(AccessUnit { key: true, data: vec![0; 1024] });
+            assert!(matches!(queue.pop(), Some(ScreenEvent::Frame(_))), "the small key frame is shown");
+            while queue.pop().is_some() {}
+        }
+        assert!(!queue.has_end(), "no stop while pictures get through");
+    }
+
+    #[test]
+    fn units_under_the_cap_never_count_as_too_large() {
+        let mut queue = FrameQueue::new(30);
+        for _ in 0..OVERSIZE_KEY_FRAMES_GIVE_UP * 2 {
+            queue.push(AccessUnit { key: true, data: vec![0; MAX_ACCESS_UNIT_BYTES] });
+            assert!(matches!(queue.pop(), Some(ScreenEvent::Frame(_))));
+        }
+        assert!(!queue.has_end());
     }
 }
