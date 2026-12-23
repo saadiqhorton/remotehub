@@ -34,7 +34,7 @@ function parseHello(raw) {
 
 let nextConnection = 1;
 
-export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostStatus = null, sound = null }) {
+export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostStatus = null, sound = null, screen = null }) {
   let detachStatus = () => {};
   let boundHostId = null;
   const timeout = setTimeout(() => {
@@ -97,7 +97,7 @@ export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostS
         version: typeof parsed.hello.version === 'string' ? parsed.hello.version : null,
         mode: parsed.hello.mode === 'persistent' || parsed.hello.mode === 'temporary' ? parsed.hello.mode : null,
         protocol: PROTOCOL_VERSION,
-        operations: Array.isArray(parsed.hello.operations) ? parsed.hello.operations.filter((op) => ['fs.list', 'fs.list.page', 'fs.read', 'fs.write', 'exec.run', 'audio.capture'].includes(op)) : [],
+        operations: Array.isArray(parsed.hello.operations) ? parsed.hello.operations.filter((op) => ['fs.list', 'fs.list.page', 'fs.read', 'fs.write', 'exec.run', 'audio.capture', 'screen.capture'].includes(op)) : [],
         // SAA-333: an agent that reports files.watch serves directory watches on this socket.
         watch: parsed.hello.capabilities?.files?.watch === true,
       },
@@ -110,6 +110,7 @@ export function attachAgent(ws, { store, registry, log, limiter, clientIp, hostS
       if (current?.ws !== ws) return; // a replaced connection no longer speaks for this computer
       if (current.resolveRequest(message)) return;
       if (message?.event === 'filesystemEvent') return current.deliver(message); // live watch (server/agent-watch.js)
+      screen?.agentEvent(host.id, message); // RemoteHub stream frames (server/desktop-screen.js)
       sound?.agentEvent(host.id, message); // desktop sound (server/desktop-sound.js)
     });
     log(`agent connected host=${host.id}`);

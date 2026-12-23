@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Desktop (RemoteHub stream)**: a computer whose RemoteHub agent reports `desktop.nativeStream` can show its own screen
+  in the browser (H.264 from the agent, decoded with WebCodecs). It is a fourth desktop connection, chosen per computer; Auto
+  uses it only after RDP and VNC. RDP and VNC are unchanged. Keyboard, pointer and wheel are forwarded only while the picture
+  has focus, and held keys and buttons are released on blur, on Disconnect and on close. Needs a secure page and a recent
+  Chrome or Edge. Wire contract: [docs/native-stream.md](docs/native-stream.md). Linux agents only in this version.
 - **Files**: a computer whose agent is connected outbound (registered with RemoteHub) now shows LIVE and
   updates on create, rename and delete without polling. Agents older than this keep polling.
 - **Files**: a per-computer setting, off by default, starts the temporary connection when Files opens

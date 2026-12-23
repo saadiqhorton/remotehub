@@ -680,6 +680,10 @@ button.files-crumb:hover:not(:disabled) { color: var(--color-accent-ink); }
 .desktop-guac-display { position: relative; }
 .desktop-canvas { display: block; outline: none; cursor: default; image-rendering: auto; }
 .desktop-canvas:focus-visible { box-shadow: 0 0 0 2px var(--color-accent-ink); }
+/* SAA-311: RemoteHub stream. The picture fits the viewport and keeps its aspect ratio. */
+.desktop-display-stream { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.desktop-stream-canvas { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; outline: none; cursor: default; }
+.desktop-stream-canvas:focus-visible { outline: 2px solid var(--color-accent-ink); outline-offset: -2px; }
 /* A fixed height, whatever the status says or which controls show: a toolbar that grew or
    shrank would resize the viewport and with it the remote desktop. Narrow panes compact the
    controls, and the narrowest use a fixed two-row grid so every control stays reachable. */

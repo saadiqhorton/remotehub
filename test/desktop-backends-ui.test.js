@@ -24,7 +24,8 @@ test('chooser lists Auto + every backend with availability and reasons; unavaila
   assert.equal(radio(option(root, 'rdp')).getAttribute('disabled'), null);
   assert.match(option(root, 'vnc').textContent, /port 5900/);
   assert.equal(radio(option(root, 'vnc')).getAttribute('disabled'), '');
-  assert.equal(option(root, 'nativeStream'), undefined, 'RemoteHub stream is hidden until it can be used');
+  assert.equal(radio(option(root, 'nativeStream')).getAttribute('disabled'), null, 'RemoteHub stream is offered while the agent reports it (SAA-311)');
+  assert.match(option(root, 'nativeStream').textContent, /RemoteHub stream.*Shows the computer/);
   assert.doesNotMatch(root.textContent ?? '', /Remote Hub|Native|coming soon/);
   for (const fn of radio(option(root, 'rdp')).listeners.get('change')) fn({});
   assert.deepEqual(picked, ['rdp']);
@@ -53,7 +54,8 @@ test('missing service explanation: per-backend reasons and the optional agent/he
   const btn = find(node, (x) => x.tagName?.toLowerCase() === 'button')[0];
   for (const fn of btn.listeners.get('click')) fn({});
   assert.equal(setup, 1);
-  const withAgent = missingServiceExplanation(selectDesktopBackend(desktopBackends({ capabilities: { desktop: { nativeStream: true } } })));
+  // An explicit RDP choice that fails, while an agent is connected (SAA-311: Auto would take the stream instead).
+  const withAgent = missingServiceExplanation(selectDesktopBackend(desktopBackends({ discovery: { rdp: { available: false, reason: 'Nothing answered on port 3389.' } }, capabilities: { desktop: { nativeStream: true } } }), 'rdp'));
   assert.ok(!/temporary helper/.test(withAgent.textContent), 'no helper pitch when an agent is already connected');
   assert.equal(missingServiceExplanation({ backend: 'rdp' }), null);
 });
