@@ -150,7 +150,8 @@ impl<S: Read + Write> WsJson<S> {
             match self.stream.read(&mut incoming) {
                 Ok(0) => return Ok(Incoming::Eof),
                 Ok(length) => self.buffer.extend_from_slice(&incoming[..length]),
-                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                // An interrupted read has transferred nothing; polling again is the right answer.
+                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                     return Ok(Incoming::Timeout);
                 }
                 Err(error) => return Err(error),
