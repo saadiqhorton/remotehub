@@ -23,5 +23,16 @@ screencapturekit = "=0.3.0"
 core-media-rs = "0.3"
 core-foundation = "0.10"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust X11 client for screen-session input (XTEST) and root geometry (SAA-315).
+x11rb = { version = "0.13", features = ["xtest"] }
+x11rb-protocol = "0.13"
+# D-Bus client for the xdg-desktop-portal RemoteDesktop and ScreenCast interfaces (SAA-316).
+# Pure Rust. zbus 3 is the newest line that keeps this crate's rust-version at 1.74.
+zbus = "=3.15.2"
+# zbus 3 runs on async-io; these two are the executor and stream helpers the consent wait uses.
+async-io = "1.13"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "0.16"

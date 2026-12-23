@@ -4,8 +4,9 @@
 // Documented preference (owner-approved, never based on the host's OS):
 //   1. RDP  - TLS with a pinned certificate (SAA-304)
 //   2. VNC  - through guacd (SAA-305)
-//   3. RemoteHub stream (coming soon) - listed when an agent reports it, but not selectable until
-//      SAA-311 integrates it into DesktopSession.
+//   3. RemoteHub stream - the computer's own screen from its RemoteHub agent (docs/native-stream.md).
+//      Offered only while a connected agent reports desktop.nativeStream; Auto reaches it only after
+//      RDP and VNC are unavailable.
 //
 // RDP without TLS is unsupported: it is listed with NO_TLS_RDP as its reason, is never
 // available or selectable, Auto skips it, and an explicit pick of RDP is refused with that message.
@@ -17,13 +18,13 @@
 // A backend entry: { backend, available, selectable, insecure (RDP found without TLS: unsupported), unconfirmed, port, note, reason }.
 //   available  - the host offers it (probe, agent report or configured) AND RemoteHub can
 //                serve it (guacd plugin present, where relevant)
-//   selectable - available and implemented (false for nativeStream for now)
+//   selectable - available (every backend RemoteHub implements is selectable once offered)
 //   reason     - why it is not available or selectable ('' when it is)
 
 export const DESKTOP_BACKEND_ORDER = Object.freeze(['rdp', 'vnc', 'nativeStream']);
 export const DESKTOP_PREFERENCES = Object.freeze(['auto', ...DESKTOP_BACKEND_ORDER]);
 export const BACKEND_LABELS = Object.freeze({ auto: 'Auto (recommended)', nativeStream: 'RemoteHub stream', rdp: 'RDP', vnc: 'VNC' });
-export const NATIVE_NOT_YET = "RemoteHub's own desktop streaming isn't available yet.";
+export const NATIVE_NOTE = 'Shows the computer’s own screen through its RemoteHub agent.';
 export const NO_TLS_RDP = "RemoteHub can't open a remote desktop on this computer. Try VNC instead.";
 export const NOT_CHECKED = 'not checked (use Check desktop options)';
 const NOT_DISCOVERED = 'Not found the last time RemoteHub checked. Click Check desktop options first.';
@@ -46,8 +47,8 @@ export function desktopBackends({ discovery = {}, capabilities = {}, guacdProtoc
   return DESKTOP_BACKEND_ORDER.map((backend) => {
     if (backend === 'nativeStream') {
       const offered = caps.nativeStream === true;
-      return { backend, available: offered, selectable: false, source: offered ? 'agent' : null,
-        reason: offered ? NATIVE_NOT_YET : 'Needs the RemoteHub agent installed on this computer.' };
+      return { backend, available: offered, selectable: offered, insecure: false, unconfirmed: false, port: null, source: offered ? 'agent' : null,
+        note: offered ? NATIVE_NOTE : '', reason: offered ? '' : 'Needs the RemoteHub agent installed on this computer.' };
     }
     const found = isObject(discovery?.[backend]) ? discovery[backend] : null;
     // The latest real probe wins over saved settings: if discovery just found nothing on the
@@ -74,6 +75,15 @@ export function desktopBackends({ discovery = {}, capabilities = {}, guacdProtoc
     const note = unconfirmed ? 'found; you’ll be asked to confirm before first use' : '';
     return { backend, available, selectable: available, insecure: false, unconfirmed, port, note, source, reason };
   });
+}
+
+/**
+ * The backend a host's Desktop opens, from the same inputs on the server and in the browser:
+ * the discovery restriction (only what the last check found), then the owner's preference.
+ * Returns the selectDesktopBackend result ({ backend: null, ... } when none can be used).
+ */
+export function chosenBackend(host) {
+  return selectDesktopBackend(restrictToDiscovery(host?.desktopBackends, host?.desktopDiscovery), host?.desktopPreference || 'auto');
 }
 
 /**

@@ -1,4 +1,4 @@
-import { BACKEND_LABELS, DESKTOP_NOT_SET_UP_HERE, restrictToDiscovery, selectDesktopBackend } from './desktop-auto.js';
+import { BACKEND_LABELS, DESKTOP_NOT_SET_UP_HERE, chosenBackend, restrictToDiscovery, selectDesktopBackend } from './desktop-auto.js';
 
 // Live agent status for the host rail and edit dialog (SAA-296, SAA-300).
 //
@@ -77,6 +77,8 @@ export function hostActions(host) {
 // from the owner's preference (PUT {preference}); nothing here pins or sends credentials.
 export { DESKTOP_NOT_SET_UP_HERE };
 function desktopAction(host, capabilityDesktop) {
+  // SAA-311: the RemoteHub stream needs only the computer's agent, so it opens without saved settings.
+  if (chosenBackend(host).backend === 'nativeStream') return { type: 'desktop', label: 'Desktop', enabled: true, reason: '' };
   const configured = Boolean(host?.desktop?.protocol);
   const choice = configured ? null : discoveredChoice(host);
   const discovered = choice?.backend ?? null;

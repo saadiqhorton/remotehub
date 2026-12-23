@@ -155,7 +155,7 @@ test('preference: Auto picks RDP with the discovered port; explicit VNC; native 
     assert.deepEqual([vnc.body.host.desktop.protocol, vnc.body.host.desktopPreference], ['vnc', 'vnc']);
     const native = await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { preference: 'nativeStream' } });
     assert.equal(native.status, 400);
-    assert.match(native.body.error, /own desktop streaming isn't available yet/, 'nativeStream refused until SAA-311');
+    assert.match(native.body.error, /Needs the RemoteHub agent installed on this computer/, 'RemoteHub stream refused without a connected agent (SAA-311)');
     assert.equal((await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { preference: 'windows' } })).status, 400);
     // An explicit protocol still works exactly as before (SAA-305 path), preference absent.
     assert.equal((await s.client.request(`/api/hosts/${s.host.id}/desktop`, { method: 'PUT', body: { protocol: 'rdp', port: 3390 } })).body.host.desktop.port, 3390);
@@ -499,7 +499,7 @@ test('review (5)(6): password/certPin refused on every path; nativeStream 400 (S
     }
     const native = await a.put({ preference: 'nativeStream' });
     assert.equal(native.status, 400);
-    assert.match(native.body.error, /own desktop streaming isn't available yet/);
+    assert.match(native.body.error, /Needs the RemoteHub agent installed on this computer/, 'RemoteHub stream refused without a connected agent (SAA-311)');
     assert.equal((await a.put({ preference: 'rdp', protocol: 'vnc' })).status, 400);
     assert.equal((await a.put({ preference: 'auto', protocol: 'vnc' })).status, 400);
     const agree = await a.put({ preference: 'vnc', protocol: 'vnc', port: vnc.port });

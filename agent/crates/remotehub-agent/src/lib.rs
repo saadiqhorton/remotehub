@@ -26,6 +26,7 @@ pub mod audio;
 pub mod capabilities;
 pub mod config;
 pub mod commands;
+pub mod desktop;
 pub mod files;
 pub mod helper;
 pub mod install;

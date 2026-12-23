@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Desktop (RemoteHub stream)**: a computer whose RemoteHub agent reports `desktop.nativeStream` can show its own screen
+  in the browser (H.264 from the agent, decoded with WebCodecs). It is a fourth desktop connection, chosen per computer; Auto
+  uses it only after RDP and VNC. RDP and VNC are unchanged. Keyboard, pointer and wheel are forwarded only while the picture
+  has focus, and held keys and buttons are released on blur, on Disconnect and on close. Needs a secure page and a recent
+  Chrome or Edge. Wire contract: [docs/native-stream.md](docs/native-stream.md). Linux agents only in this version.
 - **Agent builds**: the server checks each agent build in `HELPER_DIR` against `SHA256SUMS` before sending it
   to a computer. A build that differs is refused with a plain message and nothing is uploaded. A missing
   `SHA256SUMS` still sends the build, with a warning in the server log. `npm run build-agent` writes

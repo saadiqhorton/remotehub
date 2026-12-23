@@ -15,8 +15,13 @@ it from any browser in tabs. Styled with the [Editorial Mono](design-system/edit
   Files opens** in that computer's settings (off by default). The automatic start is skipped while the
   installed agent is connected, and it runs at most once per Files connection.
 - **Desktop**: VNC and RDP in the browser through [guacd](deploy/guacd.md), including remote sound.
-- **Agent** (optional): a small Rust service on a computer that adds live file events and desktop sound,
-  and can be installed from RemoteHub with one click. See [`agent/README.md`](agent/README.md).
+- **RemoteHub stream** (optional, Linux): the computer's own screen, sent by its RemoteHub agent as H.264 and
+  shown with the browser's WebCodecs decoder. Choose it per computer (**Desktop connection**), or leave Auto,
+  which uses it only when RDP and VNC are unavailable. Needs a secure page (HTTPS or localhost), a recent Chrome
+  or Edge, and the agent connected. Keys, mouse and wheel go to the computer while the picture has focus; nothing
+  stays held when you leave. Wire contract: [`docs/native-stream.md`](docs/native-stream.md).
+- **Agent** (optional): a small Rust service on a computer that adds live file events, desktop sound and the
+  RemoteHub stream, and can be installed from RemoteHub with one click. See [`agent/README.md`](agent/README.md).
 - **MCP** (optional): let AI clients such as Claude, ChatGPT, and Cursor use selected connected computers
   through OAuth. See [Remote MCP tools](#remote-mcp-tools).
 
