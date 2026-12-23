@@ -34,6 +34,8 @@ pub enum Call {
     Button { button: i32, pressed: bool },
     Axis { axis: u32, steps: i32 },
     Key { keysym: i32, pressed: bool },
+    /// Release every key and button still held, as the X backend does.
+    ReleaseAll,
 }
 
 /// Turn one validated batch into portal calls. `size` is the stream's logical size.
@@ -68,7 +70,7 @@ pub fn resolve(events: &[InputEvent], stream: u32, size: (u32, u32)) -> Result<V
                 let keysym = i32::try_from(keysym).map_err(|_| DesktopError::new(format!("the key \"{code}\" is not supported")))?;
                 calls.push(Call::Key { keysym, pressed: *down });
             }
-            InputEvent::ReleaseAll => {}
+            InputEvent::ReleaseAll => calls.push(Call::ReleaseAll),
         }
     }
     Ok(calls)
@@ -93,6 +95,10 @@ impl PortalInput {
     }
 
     fn send(&mut self, call: &Call) -> Result<(), DesktopError> {
+        if let Call::ReleaseAll = call {
+            self.release_everything();
+            return Ok(());
+        }
         let path: &OwnedObjectPath = &self.session.path;
         let options = std::collections::HashMap::<&str, Value>::new();
         let conn = &self.session.conn;
@@ -141,6 +147,7 @@ impl PortalInput {
                     &(path, options, *keysym, state),
                 )
             }
+            Call::ReleaseAll => unreachable!("handled above"),
         };
         result.map(|_| ()).map_err(|error| DesktopError::new(format!("the desktop portal stopped accepting input: {error}")))
     }
@@ -219,6 +226,29 @@ mod tests {
             (10, 10),
         );
         assert!(failed.unwrap_err().message.contains("not supported"));
+    }
+
+    #[test]
+    fn release_all_is_resolved_in_batch_order_so_held_keys_and_buttons_are_let_go() {
+        let calls = resolve(
+            &[
+                InputEvent::Key { code: "KeyA".into(), down: true },
+                InputEvent::Button { button: 0, down: true },
+                InputEvent::ReleaseAll,
+            ],
+            1,
+            (10, 10),
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                Call::Key { keysym: 0x61, pressed: true },
+                Call::Button { button: 0x110, pressed: true },
+                Call::ReleaseAll,
+            ],
+            "releaseAll must reach the backend, which releases what is held"
+        );
     }
 
     #[test]

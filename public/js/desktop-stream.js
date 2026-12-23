@@ -203,7 +203,11 @@ export class NativeStreamView {
       const queued = this.pending;
       this.pending = [];
       for (const chunk of queued) this.decodeChunk(chunk);
-    }, () => this.fail('unavailable', 'codec', STREAM_MESSAGES.codec));
+    }, () => {
+      // A rejection from an earlier format message must not stop the decoder that replaced it.
+      if (generation !== this.generation || this.decoder !== decoder) return;
+      this.fail('unavailable', 'codec', STREAM_MESSAGES.codec);
+    });
   }
 
   onFrame(buffer) {

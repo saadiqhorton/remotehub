@@ -170,6 +170,48 @@ test('a codec this browser cannot decode is refused in plain words', async () =>
   assert.equal(env.socket().closedWith[0], 1000, 'the socket is closed, not left open');
 });
 
+/** A decoder whose isConfigSupported answers are settled by the test, in the order they were asked. */
+class SettledDecoder extends FakeDecoder {
+  static asked = [];
+  static isConfigSupported(config) {
+    return new Promise((resolve, reject) => SettledDecoder.asked.push({ config, resolve, reject }));
+  }
+}
+
+test('a stale isConfigSupported rejection from an earlier format does not stop the newer decoder', async () => {
+  SettledDecoder.asked = [];
+  const env = viewWith({ VideoDecoderImpl: SettledDecoder });
+  env.view.start();
+  env.socket().open();
+  env.socket().text({ type: 'format', width: 2, height: 2, codec: 'avc1.42E01F' });
+  env.socket().text({ type: 'format', width: 2, height: 2, codec: 'avc1.640028' });
+  SettledDecoder.asked[1].resolve({ supported: true, config: SettledDecoder.asked[1].config });
+  await tick();
+  SettledDecoder.asked[0].reject(new Error('stale'));
+  await tick();
+  assert.equal(env.socket().closedWith, null, 'the socket stays open for the newer format');
+  assert.notEqual(env.statuses.at(-1).state, 'unavailable', 'the stale rejection is not reported');
+  env.socket().binary([1, 1]);
+  assert.equal(env.decoder().chunks.length, 1, 'the newer decoder still decodes');
+});
+
+test('a stale isConfigSupported answer that says unsupported does not replace the newer decoder either', async () => {
+  SettledDecoder.asked = [];
+  const env = viewWith({ VideoDecoderImpl: SettledDecoder });
+  env.view.start();
+  env.socket().open();
+  env.socket().text({ type: 'format', width: 2, height: 2, codec: 'avc1.42E01F' });
+  env.socket().text({ type: 'format', width: 2, height: 2, codec: 'avc1.640028' });
+  SettledDecoder.asked[1].resolve({ supported: true, config: SettledDecoder.asked[1].config });
+  await tick();
+  SettledDecoder.asked[0].resolve({ supported: false, config: SettledDecoder.asked[0].config });
+  await tick();
+  assert.equal(env.socket().closedWith, null);
+  assert.notEqual(env.statuses.at(-1).state, 'unavailable');
+  env.socket().binary([1, 1]);
+  assert.equal(env.decoder().chunks.length, 1);
+});
+
 test('the server’s words reach the tab: waiting, asking the person at the computer, unavailable and ended', async () => {
   const env = await liveView();
   env.socket().text({ type: 'waiting', reason: 'no-agent' });
