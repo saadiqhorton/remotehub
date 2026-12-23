@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,9 +31,10 @@ async function waitFor(predicate, label, timeout = 8000) {
  * One RemoteHub, one fake computer, one owner signed in, and one host record for the computer.
  * `installer(ctx)` plays the agent's own `install` command; it may return a promise.
  */
-async function fixture({ uname = 'Linux x86_64', installer = async () => ({ exit: 0 }), binary = true, trusted = true } = {}) {
+async function fixture({ uname = 'Linux x86_64', installer = async () => ({ exit: 0 }), binary = true, trusted = true, sums } = {}) {
   const helperDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-install-builds-'));
   if (binary) await fs.writeFile(path.join(helperDir, 'remotehub-agent-linux-x86_64'), BINARY_BYTES);
+  if (sums !== undefined) await fs.writeFile(path.join(helperDir, 'SHA256SUMS'), sums);
   const logs = [];
   let tree = null;
   const seen = { installs: [] };
@@ -337,6 +339,29 @@ test('a computer whose system RemoteHub cannot install on is refused before anyt
     assert.equal(res.body.code, 'unsupported');
     assert.match(res.body.error, /only on Linux and Mac/);
     NO_INSTALL_ON_COMPUTER(f);
+  });
+});
+
+// SAA-335: the build is checked against SHA256SUMS before the computer is touched.
+const sumLine = (bytes) => `${createHash('sha256').update(bytes).digest('hex')}  remotehub-agent-linux-x86_64\n`;
+
+test('SAA-335: a build that differs from its published digest is refused in plain words and uploads nothing', async () => {
+  await withFixture({ sums: sumLine(Buffer.from('THE PUBLISHED AGENT')) }, async (f) => {
+    const res = await f.install();
+    assert.equal(res.status, 503);
+    assert.equal(res.body.code, 'build-mismatch');
+    assert.match(res.body.error, /isn’t the one that was published/);
+    assert.doesNotMatch(res.body.error, /checksum|digest|SHA|hash/i);
+    NO_INSTALL_ON_COMPUTER(f);
+    assert.equal(f.stored().agentCredential, undefined, 'no credential is issued for a refused build');
+  });
+});
+
+test('SAA-335: a build that matches its published digest installs as before', async () => {
+  await withFixture({ sums: sumLine(BINARY_BYTES) }, async (f) => {
+    const res = await f.install();
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(f.seen.installs[0].snapshot.exeBytes, BINARY_BYTES);
   });
 });
 
