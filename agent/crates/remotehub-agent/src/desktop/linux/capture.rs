@@ -102,6 +102,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// The encoder's input, when the command was given a piped one.
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
     /// Start capturing `input` pixels of the display and encoding them at `output` size.
     pub fn spawn(display: &Display, input: (u32, u32), output: (u32, u32), fps: u32) -> Result<Encoder, DesktopError> {
         let args = ffmpeg_args(&display.name(), input, output, fps);

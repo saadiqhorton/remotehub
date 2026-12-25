@@ -16,3 +16,7 @@ pub fn probe() -> Result<(), DesktopError> {
 pub fn start(_options: ScreenOptions, _cancel: &std::sync::atomic::AtomicBool) -> Result<(Session, ScreenInfo), DesktopError> {
     Err(DesktopError::new(NOT_BUILT))
 }
+
+pub fn session_present() -> bool {
+    false
+}

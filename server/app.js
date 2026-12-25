@@ -451,9 +451,12 @@ export async function createServer(config, { log = console.log } = {}) {
       res.json({
         ok: true,
         host: viewHost(installed.host),
-        message: installed.connected === false
-          ? `The agent is installed on ${host.name}, but it has not connected yet. It usually takes a few seconds; this page shows Connected when it does.`
-          : `The agent is installed on ${host.name} as a background service and connected.`,
+        message: [
+          installed.connected === false
+            ? `The agent is installed on ${host.name}, but it has not connected yet. It usually takes a few seconds; this page shows Connected when it does.`
+            : `The agent is installed on ${host.name} as a background service and connected.`,
+          installed.note,
+        ].filter(Boolean).join(' '),
       });
     } catch (error) {
       const known = error instanceof HelperError;

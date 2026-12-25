@@ -152,6 +152,11 @@ pub fn start(options: ScreenOptions, cancel: &std::sync::atomic::AtomicBool) -> 
     platform::start(options, cancel)
 }
 
+/// Whether a Wayland session of this user exists right now. It is cheap enough to ask while idle.
+pub fn session_present() -> bool {
+    platform::session_present()
+}
+
 /// Whether this build has a desktop backend at all.
 pub const SUPPORTED: bool = cfg!(target_os = "linux");
 

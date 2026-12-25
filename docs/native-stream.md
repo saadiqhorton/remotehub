@@ -9,7 +9,8 @@ agent. Video is H.264 over the existing agent WebSocket, decoded with WebCodecs
 - `screen.start` `{maxWidth?: 1920, maxFps?: 30}` → `{width, height, codec}`; `codec` is a
   WebCodecs string such as `avc1.42E01F`. Errors are plain words safe to show the user.
   A second start replaces the first (and cancels its wait).
-  - **Consent wait (Wayland).** The start may wait for the person at the computer to answer
+  - **Consent wait (Wayland portal: GNOME, KDE).** Hyprland, Sway and other wlroots desktops show
+    no dialog. On portal desktops the start may wait for the person at the computer to answer
     the desktop portal's dialog. The agent waits at most 120 s for the whole start (its
     `CONSENT_TIMEOUT`, counted from the start of the portal request) and then answers with an
     error. A refusal answers with an error such as "the person on this computer declined …".

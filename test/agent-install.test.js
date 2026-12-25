@@ -205,6 +205,15 @@ test('an unknown host key is shown to the owner and nothing is sent until they a
   });
 });
 
+test('a note from a finished install is shown with the success message', async () => {
+  const installer = async () => ({ exit: 0, stdout: 'installed\nnote: Screen sharing is off: ffmpeg is not installed on this computer\n' });
+  await withFixture({ installer }, async (f) => {
+    const res = await f.install();
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.match(res.body.message, /installed on Install target.* Screen sharing is off: ffmpeg is not installed on this computer$/);
+  });
+});
+
 test('when the agent prints its reason on stdout instead of stderr, that reason is reported', async () => {
   const installer = async () => ({ exit: 1, stdout: 'remotehub-agent install: the token file is empty\n' });
   await withFixture({ installer }, async (f) => {

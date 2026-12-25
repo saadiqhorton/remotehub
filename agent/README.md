@@ -227,7 +227,12 @@ the stream as not built yet, so they never advertise it.
 - `ffmpeg` on the service's PATH, built with `libx264` and `x11grab` (`ffmpeg -encoders` lists
   libx264 and `-devices` lists x11grab). Debian and Ubuntu: `sudo apt install ffmpeg`.
 - The XTEST extension on the X server (enabled by default on Xorg and Xvfb).
-- On a Wayland session the stream uses the desktop portal instead of X11. See
+- On Hyprland, Sway and other wlroots-family compositors, the agent copies the screen and sends
+  input through the compositor's own protocols. It needs only `ffmpeg` with `libx264` (Arch:
+  `sudo pacman -S ffmpeg`). There is **no approval dialog**: anyone signed in to RemoteHub can see
+  and control that desktop once the agent is installed. The first screen is shared, a rotated
+  screen is shown unrotated, and keys follow the US layout.
+- On other Wayland desktops (GNOME, KDE) the stream uses the desktop portal. See
   [Wayland: consent and the restore token](#wayland-consent-and-the-restore-token).
 
 **Checked on:** Debian 12 (bookworm) in a container, with ffmpeg 5.1.9 (libx264, x11grab),
@@ -264,6 +269,8 @@ Xvfb 21 and Xephyr 21 (`-resizeable`), and x11rb 0.13. Not checked on a real gra
 ```sh
 cd agent
 cargo test --all                         # unit and lifecycle tests, no display needed
+# End to end against a headless Sway (wlroots); see the script for what it needs:
+tests/wlroots-desktop.sh <path to the lib test binary>
 # End to end, against a live X display (opt-in):
 REMOTEHUB_REAL_DESKTOP=1 REMOTEHUB_DESKTOP_DISPLAY=:99 REMOTEHUB_DESKTOP_AUTH=/tmp/x/xauth \
   cargo test --test desktop_stream the_agent_streams -- --test-threads=1

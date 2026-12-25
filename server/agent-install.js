@@ -241,6 +241,12 @@ function runInstallCommand(conn, command, timeoutMs) {
   });
 }
 
+/** What the agent wants the person to know about a finished install: its last `note: ` line, or ''. */
+function installNote(stdout) {
+  const line = redactSecrets(stdout).split('\n').map((text) => text.trim()).filter((text) => text.startsWith('note: ')).pop();
+  return line ? line.slice('note: '.length).slice(0, REASON_MAX) : '';
+}
+
 /** The agent's own one-line reason: the last non-empty line of `text`, without the `remotehub-agent install:` prefix. */
 function lastLine(text) {
   const lines = redactSecrets(text).split('\n').map((line) => line.trim()).filter(Boolean);
@@ -262,6 +268,7 @@ async function runInstall({ store, registry, host: hostRef, password, acceptFing
   let dirCreated = false;
   let credentialIssued = false;
   let failure = null;
+  let note = '';
   try {
     const host = store.getHost(hostId);
     if (!host) throw new HelperError('not-found', 'Computer not found.');
@@ -299,6 +306,7 @@ async function runInstall({ store, registry, host: hostRef, password, acceptFing
     const run = await runInstallCommand(conn, command, timeoutMs);
     if (run.timedOut) throw new HelperError('install-timeout', `The computer didn’t finish installing the agent within ${timeoutMs / 1000} seconds.`);
     if (run.exitCode !== 0) throw installFailure(run);
+    note = installNote(run.stdout);
   } catch (error) {
     failure = error instanceof HelperError
       ? error
@@ -327,7 +335,7 @@ async function runInstall({ store, registry, host: hostRef, password, acceptFing
   }
   log(`agent install host=${hostId} platform=${label} outcome=${failure ? failure.code : 'installed'}`);
   if (failure) throw failure;
-  return { host: store.getHost(hostId), platform: label, connected };
+  return { host: store.getHost(hostId), platform: label, connected, note };
 }
 
 /** Poll until the registry reports the agent connected, or the deadline passes. */
