@@ -16,6 +16,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
+#[cfg(test)]
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,17 +30,27 @@ use crate::desktop::{DesktopError, ScreenInfo, ScreenOptions, Session};
 
 const NEEDED: [&str; 3] = ["zwlr_screencopy_manager_v1", "zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1"];
 
-/// The Wayland socket of the signed-in user's session: `WAYLAND_DISPLAY`, else a `wayland-N`
-/// socket in `XDG_RUNTIME_DIR`. The second form matters for the background service, which can
-/// start before the compositor has told systemd where it is.
+/// The Wayland socket of the signed-in user's session, if something is listening on it:
+/// `WAYLAND_DISPLAY`, else a `wayland-N` socket in `XDG_RUNTIME_DIR`. The second form matters for
+/// the background service, which can start before the compositor has told systemd where it is.
+/// A session that says it is X11 is never searched: a compositor nested inside it is not the desktop.
 pub fn socket() -> Option<PathBuf> {
-    socket_from(env::var_os("WAYLAND_DISPLAY").as_deref(), env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new))
+    socket_from(
+        env::var_os("WAYLAND_DISPLAY").as_deref(),
+        env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new),
+        env::var_os("XDG_SESSION_TYPE").as_deref(),
+    )
 }
 
-fn socket_from(display: Option<&OsStr>, runtime: Option<&Path>) -> Option<PathBuf> {
+fn socket_from(display: Option<&OsStr>, runtime: Option<&Path>, session: Option<&OsStr>) -> Option<PathBuf> {
+    let listening = |path: &Path| UnixStream::connect(path).is_ok();
     if let Some(display) = display.filter(|value| !value.is_empty()) {
         let display = Path::new(display);
-        return if display.is_absolute() { Some(display.to_path_buf()) } else { Some(runtime?.join(display)) };
+        let path = if display.is_absolute() { display.to_path_buf() } else { runtime?.join(display) };
+        return listening(&path).then_some(path);
+    }
+    if session.is_some_and(|kind| kind == "x11") {
+        return None;
     }
     let mut found: Vec<PathBuf> = fs::read_dir(runtime?)
         .ok()?
@@ -50,6 +62,7 @@ fn socket_from(display: Option<&OsStr>, runtime: Option<&Path>) -> Option<PathBu
                 && entry.file_type().is_ok_and(|kind| kind.is_socket())
         })
         .map(|entry| entry.path())
+        .filter(|path| listening(path))
         .collect();
     found.sort();
     found.pop()
@@ -117,22 +130,35 @@ pub fn start(options: ScreenOptions) -> Result<(Session, ScreenInfo), DesktopErr
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_named_display_is_used_and_a_relative_one_is_under_the_runtime_dir() {
-        let runtime = Path::new("/run/user/1000");
-        assert_eq!(socket_from(Some(OsStr::new("wayland-1")), Some(runtime)), Some(runtime.join("wayland-1")));
-        assert_eq!(socket_from(Some(OsStr::new("/tmp/w")), None), Some(PathBuf::from("/tmp/w")));
+    fn runtime_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("rh-wl-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
-    fn without_a_name_only_a_real_wayland_socket_counts() {
-        let dir = env::temp_dir().join(format!("rh-wl-{}", std::process::id()));
+    fn a_named_display_counts_only_once_something_listens_on_it() {
+        let dir = runtime_dir("named");
+        let named = Some(OsStr::new("wayland-1"));
+        assert_eq!(socket_from(named, Some(&dir), None), None, "not created yet");
+        let listener = UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert_eq!(socket_from(named, Some(&dir), None), Some(dir.join("wayland-1")));
+        assert_eq!(socket_from(Some(dir.join("wayland-1").as_os_str()), None, None), Some(dir.join("wayland-1")));
+        drop(listener);
+        assert_eq!(socket_from(named, Some(&dir), None), None, "a socket left behind");
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_a_name_only_a_live_socket_outside_an_x11_session_counts() {
+        let dir = runtime_dir("found");
         fs::write(dir.join("wayland-0"), "not a socket").unwrap();
-        assert_eq!(socket_from(None, Some(&dir)), None);
-        let _listener = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
-        assert_eq!(socket_from(Some(OsStr::new("")), Some(&dir)), Some(dir.join("wayland-1")));
+        drop(UnixListener::bind(dir.join("wayland-2")).unwrap());
+        assert_eq!(socket_from(None, Some(&dir), None), None);
+        let _listener = UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert_eq!(socket_from(Some(OsStr::new("")), Some(&dir), None), Some(dir.join("wayland-1")));
+        assert_eq!(socket_from(None, Some(&dir), Some(OsStr::new("x11"))), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
