@@ -39,7 +39,7 @@ const RESTORE_RELATIVE: &str = ".remotehub/desktop-restore-token";
 /// Whether this session is Wayland: a Wayland display is named, or the session type says so.
 pub fn is_session() -> bool {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).is_some();
-    set("WAYLAND_DISPLAY") || std::env::var("XDG_SESSION_TYPE").map(|value| value == "wayland").unwrap_or(false)
+    set("WAYLAND_DISPLAY") || super::wlroots::socket().is_some() || std::env::var("XDG_SESSION_TYPE").map(|value| value == "wayland").unwrap_or(false)
 }
 
 /// Whether the portal and the tools can share the screen now. The error says what is missing.

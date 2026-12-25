@@ -206,6 +206,9 @@ fn finish_helper(config: &Config, code: ExitCode) -> ExitCode {
     code
 }
 
+/// How often an outbound connection with no desktop looks for one.
+const DESKTOP_RECHECK: Duration = Duration::from_secs(10);
+
 fn run_outbound(config: &Config, capabilities: Capabilities) -> ExitCode {
     banner(config);
     let server = match ServerUrl::parse(config.server.as_deref().unwrap_or("")) {
@@ -628,7 +631,17 @@ impl<'a> Session<'a> {
         let mut screen: Option<(desktop::Session, Instant)> = None;
         // A `screen.start` still waiting for its answer (for example the consent dialog).
         let mut pending_screen: Option<PendingScreen> = None;
+        // The service can start before anyone is logged in. If there was no desktop to offer when
+        // this connection was made, reconnect once one appears, so it is advertised.
+        let waiting_for_desktop = !self.capabilities.desktop.native_stream && !desktop::session_present();
+        let mut desktop_checked = Instant::now();
         loop {
+            if waiting_for_desktop && desktop_checked.elapsed() >= DESKTOP_RECHECK {
+                desktop_checked = Instant::now();
+                if desktop::session_present() {
+                    return Ok(Outcome::Disconnected);
+                }
+            }
             // Watch events go out between reads; a read wakes at most WATCH_POLL later.
             while let Ok(event) = events.try_recv() {
                 transport.write_message(&event)?;

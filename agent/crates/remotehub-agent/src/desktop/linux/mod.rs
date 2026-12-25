@@ -15,6 +15,7 @@ pub mod capture;
 pub mod display;
 pub mod input;
 pub mod wayland;
+pub mod wlroots;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -35,10 +36,14 @@ const GEOMETRY_POLL: Duration = Duration::from_millis(500);
 /// Grab restarts allowed in ten seconds. More means the display is flapping, so the stream ends.
 const MAX_RESTARTS_PER_TEN_SECONDS: usize = 5;
 
+pub fn session_present() -> bool {
+    wlroots::socket().is_some()
+}
+
 /// Whether this host can share the desktop now. The error says what is missing.
 pub fn probe() -> Result<(), DesktopError> {
     if wayland::is_session() {
-        return wayland::probe();
+        return if wlroots::supported() { wlroots::probe() } else { wayland::probe() };
     }
     capture::ffmpeg_capabilities()?;
     display::connect()?;
@@ -49,7 +54,7 @@ pub fn probe() -> Result<(), DesktopError> {
 /// `cancel` ends a consent dialog that is still waiting for an answer; X11 never waits on one.
 pub fn start(options: ScreenOptions, cancel: &AtomicBool) -> Result<(Session, ScreenInfo), DesktopError> {
     if wayland::is_session() {
-        return wayland::start(options, cancel);
+        return if wlroots::supported() { wlroots::start(options) } else { wayland::start(options, cancel) };
     }
     capture::ffmpeg_capabilities()?;
     let (display, conn) = display::connect()?;

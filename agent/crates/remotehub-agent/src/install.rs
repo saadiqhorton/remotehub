@@ -1011,7 +1011,17 @@ pub fn run_install(options: &InstallOptions) -> ExitCode {
         token_file: options.token_file.clone(),
     };
     let result = Context::detect(!options.dry_run)
-        .and_then(|ctx| install(&ctx, &request, options.dry_run, &mut ProcessRunner));
+        .and_then(|ctx| install(&ctx, &request, options.dry_run, &mut ProcessRunner))
+        .map(|mut text| {
+            // Say what stops screen sharing now, so the person installing hears it instead of
+            // finding the option missing. RemoteHub shows lines that start with `note: `.
+            if !options.dry_run && crate::desktop::session_present() {
+                if let Err(error) = crate::desktop::probe() {
+                    text.push_str(&format!("note: Screen sharing is off: {error}\n"));
+                }
+            }
+            text
+        });
     finish("install", result)
 }
 
